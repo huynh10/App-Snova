@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from 'react';
-import { User, Customer, Partner, Product, PaymentCategory, FinanceCategory, CustomerTransaction, PartnerTransaction, RowTag } from '../types';
+import { User, Customer, Partner, Product, PaymentCategory, FinanceCategory, CustomerTransaction, PartnerTransaction, RowTag, InventoryItem, InventoryTransaction } from '../types';
 import { 
   subscribeToCustomers, 
   subscribeToPartners,
@@ -8,6 +8,8 @@ import {
   subscribeToFinanceCategories,
   subscribeToCustomerTransactions,
   subscribeToPartnerTransactions,
+  subscribeToInventoryItems,
+  subscribeToInventoryTransactions,
   apiAddCustomerTransaction,
   apiUpdateCustomerTransaction,
   apiDeleteCustomerTransaction,
@@ -58,6 +60,8 @@ export default function FinanceTab({ currentUser }: FinanceTabProps) {
   const [financeCategories, setFinanceCategories] = useState<FinanceCategory[]>([]);
   const [customerTransactions, setCustomerTransactions] = useState<CustomerTransaction[]>([]);
   const [partnerTransactions, setPartnerTransactions] = useState<PartnerTransaction[]>([]);
+  const [inventoryItems, setInventoryItems] = useState<InventoryItem[]>([]);
+  const [inventoryTransactions, setInventoryTransactions] = useState<InventoryTransaction[]>([]);
   const [rowTags, setRowTags] = useState<RowTag[]>([]);
 
   const [activeSubTab, setActiveSubTab] = useState<'report' | 'thu' | 'chi'>('report');
@@ -79,6 +83,9 @@ export default function FinanceTab({ currentUser }: FinanceTabProps) {
   // Chi filters
   const [chiStartDate, setChiStartDate] = useState('');
   const [chiEndDate, setChiEndDate] = useState('');
+  const [chiTypeFilter, setChiTypeFilter] = useState<
+    'REAL_EXPENSE' | 'PARTNER_MATERIAL' | 'PROJECT_DIRECT' | 'COMPANY_GENERAL' | 'PARTNER_DEBT' | 'WAREHOUSE' | 'ALL'
+  >('REAL_EXPENSE');
 
   // Selected project for detailed report
   const [selectedProjectReport, setSelectedProjectReport] = useState<any>(null);
@@ -100,6 +107,8 @@ export default function FinanceTab({ currentUser }: FinanceTabProps) {
     const unsubFinanceCategories = subscribeToFinanceCategories(currentUser.companyId, setFinanceCategories);
     const unsubCustomerTx = subscribeToCustomerTransactions(currentUser.companyId, setCustomerTransactions);
     const unsubPartnerTx = subscribeToPartnerTransactions(currentUser.companyId, setPartnerTransactions);
+    const unsubInventoryItems = subscribeToInventoryItems(currentUser.companyId, setInventoryItems);
+    const unsubInventoryTxs = subscribeToInventoryTransactions(currentUser.companyId, setInventoryTransactions);
     const unsubRowTags = subscribeToRowTags(currentUser.companyId, ['CUSTOMER', 'CUSTOMER_PROGRESS', 'CUSTOMER_NOTE'], setRowTags);
 
     return () => {
@@ -110,6 +119,8 @@ export default function FinanceTab({ currentUser }: FinanceTabProps) {
       unsubFinanceCategories();
       unsubCustomerTx();
       unsubPartnerTx();
+      unsubInventoryItems();
+      unsubInventoryTxs();
       unsubRowTags();
     };
   }, [currentUser.companyId]);
@@ -208,25 +219,144 @@ export default function FinanceTab({ currentUser }: FinanceTabProps) {
     alert('Đã xuất file Excel thành công!');
   };
 
+  // Phân loại chuẩn từng giao dịch trong partner_transactions để không bao giờ bị tính trùng
+  type ChiClassification =
+    | 'PARTNER_MATERIAL' // Vật tư đối tác cho công trình (Chi phí thực)
+    | 'PROJECT_WAREHOUSE' // Xuất kho ra công trình (Chi phí thực)
+    | 'PROJECT_DIRECT'   // Chi trực tiếp công trình (Chi phí thực)
+    | 'COMPANY_GENERAL'  // Chi chung công ty ngoài CT (Chi phí thực)
+    | 'PARTNER_DEBT'     // Trả nợ đối tác (Giảm công nợ, KHÔNG cộng trùng chi phí)
+    | 'INVENTORY_IMPORT' // Nhập kho (Tài sản kho, KHÔNG cộng trùng chi phí)
+    | 'IGNORE';
+
+  const classifyChiTx = (t: PartnerTransaction): {
+    kind: ChiClassification;
+    label: string;
+    badgeClass: string;
+    isRealExpense: boolean;
+    amount: number;
+  } => {
+    if (t.productId === 'INVENTORY_IMPORT') {
+      return {
+        kind: 'INVENTORY_IMPORT',
+        label: 'Nhập kho',
+        badgeClass: 'bg-amber-100 text-amber-800',
+        isRealExpense: false,
+        amount: t.purchaseAmount || 0
+      };
+    }
+    if (t.productId === 'INVENTORY_EXPORT') {
+      return {
+        kind: 'PROJECT_WAREHOUSE',
+        label: 'Xuất kho CT',
+        badgeClass: 'bg-teal-100 text-teal-800',
+        isRealExpense: true,
+        amount: t.purchaseAmount || 0
+      };
+    }
+    if (!t.customerId && Boolean(t.partnerId) && (t.purchaseAmount || 0) === 0 && (t.paidAmount || 0) > 0) {
+      return {
+        kind: 'PARTNER_DEBT',
+        label: 'Trả nợ Đối tác',
+        badgeClass: 'bg-purple-100 text-purple-800',
+        isRealExpense: false,
+        amount: t.paidAmount || 0
+      };
+    }
+    if (t.customerId) {
+      const isPartnerMat = products.some(p => p.id === t.productId) || Boolean(t.partnerId);
+      if (isPartnerMat && (t.purchaseAmount || 0) > 0) {
+        return {
+          kind: 'PARTNER_MATERIAL',
+          label: 'Vật tư đối tác',
+          badgeClass: 'bg-orange-100 text-orange-800',
+          isRealExpense: true,
+          amount: t.purchaseAmount || 0
+        };
+      }
+      const amt = t.purchaseAmount || (financeCategories.some(c => c.id === t.productId) ? t.paidAmount : 0) || 0;
+      if (amt > 0) {
+        return {
+          kind: 'PROJECT_DIRECT',
+          label: 'Chi trực tiếp CT',
+          badgeClass: 'bg-blue-100 text-blue-800',
+          isRealExpense: true,
+          amount: amt
+        };
+      }
+    }
+    if (!t.customerId && (t.purchaseAmount || 0) > 0) {
+      return {
+        kind: 'COMPANY_GENERAL',
+        label: 'Chi chung Công ty',
+        badgeClass: 'bg-slate-100 text-slate-800',
+        isRealExpense: true,
+        amount: t.purchaseAmount || 0
+      };
+    }
+    return {
+      kind: 'IGNORE',
+      label: '-',
+      badgeClass: 'bg-gray-100 text-gray-600',
+      isRealExpense: false,
+      amount: 0
+    };
+  };
+
+  const getFilteredChiRecords = () => {
+    let base = partnerTransactions
+      .map(t => ({ tx: t, meta: classifyChiTx(t) }))
+      .filter(item => item.meta.kind !== 'IGNORE' && item.meta.amount > 0);
+
+    if (chiStartDate) base = base.filter(item => item.tx.date >= chiStartDate);
+    if (chiEndDate) base = base.filter(item => item.tx.date <= chiEndDate);
+
+    const byType = base.filter(({ meta }) => {
+      switch (chiTypeFilter) {
+        case 'REAL_EXPENSE':
+          return meta.isRealExpense;
+        case 'PARTNER_MATERIAL':
+          return meta.kind === 'PARTNER_MATERIAL';
+        case 'PROJECT_DIRECT':
+          return meta.kind === 'PROJECT_DIRECT' || meta.kind === 'PROJECT_WAREHOUSE';
+        case 'COMPANY_GENERAL':
+          return meta.kind === 'COMPANY_GENERAL';
+        case 'PARTNER_DEBT':
+          return meta.kind === 'PARTNER_DEBT';
+        case 'WAREHOUSE':
+          return meta.kind === 'INVENTORY_IMPORT' || meta.kind === 'PROJECT_WAREHOUSE';
+        case 'ALL':
+        default:
+          return true;
+      }
+    });
+
+    byType.sort((a, b) => new Date(b.tx.date).getTime() - new Date(a.tx.date).getTime());
+    return { base, filtered: byType };
+  };
+
   const exportChiToExcel = () => {
-    let chiList = partnerTransactions.filter(t => t.purchaseAmount > 0 || (financeCategories.some(c => c.id === t.productId) && t.paidAmount > 0));
-    if (chiStartDate) chiList = chiList.filter(t => t.date >= chiStartDate);
-    if (chiEndDate) chiList = chiList.filter(t => t.date <= chiEndDate);
-    chiList = chiList.sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime());
-    
-    const data = chiList.map((t, index) => {
+    const { filtered } = getFilteredChiRecords();
+
+    const data = filtered.map(({ tx: t, meta }, index) => {
       const customer = customers.find(c => c.id === t.customerId);
       const partner = partners.find(p => p.id === t.partnerId);
-      const category = t.productId === 'INVENTORY_EXPORT' ? { name: 'Xuất kho' } : (products.find(p => p.id === t.productId) || financeCategories.find(c => c.id === t.productId));
+      const category =
+        t.productId === 'INVENTORY_EXPORT'
+          ? { name: 'Xuất kho' }
+          : t.productId === 'INVENTORY_IMPORT'
+          ? { name: 'Nhập kho' }
+          : products.find(p => p.id === t.productId) || financeCategories.find(c => c.id === t.productId);
       return {
         'STT': index + 1,
         'Ngày': new Date(t.date).toLocaleDateString('vi-VN'),
-        'Công trình': customer?.name || 'N/A',
+        'Phân loại': meta.label,
+        'Công trình': customer?.name || '-',
         'Nhà cung cấp': partner?.name || '-',
-        'Hạng mục chi': category?.name || 'N/A',
-        'Nội dung': t.content || '-',
+        'Hạng mục chi': category?.name || '-',
+        'Nội dung': t.content || t.note || '-',
         'Người thực hiện': t.executor || '-',
-        'Số tiền': t.purchaseAmount || t.paidAmount
+        'Số tiền': meta.amount
       };
     });
     const ws = XLSX.utils.json_to_sheet(data);
@@ -503,68 +633,142 @@ export default function FinanceTab({ currentUser }: FinanceTabProps) {
   };
 
   const renderChiList = () => {
-    let chiList = partnerTransactions.filter(t => t.purchaseAmount > 0 || (financeCategories.some(c => c.id === t.productId) && t.paidAmount > 0));
-    if (chiStartDate) chiList = chiList.filter(t => t.date >= chiStartDate);
-    if (chiEndDate) chiList = chiList.filter(t => t.date <= chiEndDate);
-    chiList = chiList.sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime());
+    const { base, filtered } = getFilteredChiRecords();
+    const totalFilteredAmount = filtered.reduce((sum, item) => sum + item.meta.amount, 0);
+
+    const countReal = base.filter(i => i.meta.isRealExpense).length;
+    const countPartnerMat = base.filter(i => i.meta.kind === 'PARTNER_MATERIAL').length;
+    const countProjectDirect = base.filter(i => i.meta.kind === 'PROJECT_DIRECT' || i.meta.kind === 'PROJECT_WAREHOUSE').length;
+    const countCompanyGen = base.filter(i => i.meta.kind === 'COMPANY_GENERAL').length;
+    const countPartnerDebt = base.filter(i => i.meta.kind === 'PARTNER_DEBT').length;
+    const countWarehouse = base.filter(i => i.meta.kind === 'INVENTORY_IMPORT' || i.meta.kind === 'PROJECT_WAREHOUSE').length;
+
+    const filterTabs: { id: typeof chiTypeFilter; label: string; count: number }[] = [
+      { id: 'REAL_EXPENSE', label: 'Chi phí thực tế', count: countReal },
+      { id: 'PARTNER_MATERIAL', label: 'Vật tư đối tác', count: countPartnerMat },
+      { id: 'PROJECT_DIRECT', label: 'Chi trực tiếp CT', count: countProjectDirect },
+      { id: 'COMPANY_GENERAL', label: 'Chi chung Công ty', count: countCompanyGen },
+      { id: 'PARTNER_DEBT', label: 'Trả nợ Đối tác', count: countPartnerDebt },
+      { id: 'WAREHOUSE', label: 'Nhập / Xuất kho', count: countWarehouse },
+      { id: 'ALL', label: 'Tất cả lịch sử', count: base.length }
+    ];
+
+    const summaryTitle =
+      chiTypeFilter === 'REAL_EXPENSE'
+        ? 'Tổng Chi Phí Thực Tế (Tính vào Tổng Doanh Thu):'
+        : chiTypeFilter === 'PARTNER_DEBT'
+        ? 'Tổng Đã Trả Nợ Đối Tác (Giảm công nợ, không cộng trùng chi phí):'
+        : chiTypeFilter === 'WAREHOUSE'
+        ? 'Tổng Giá Trị Giao Dịch Kho:'
+        : 'Tổng Số Tiền Đang Lọc:';
 
     return (
       <div className="space-y-4">
-        <div className="flex flex-wrap gap-4 items-center justify-between bg-white p-4 rounded-xl shadow-sm border border-gray-100">
-          <div className="flex flex-wrap items-center gap-4">
-            <div className="flex items-center gap-2">
-              <label className="text-sm text-gray-600">Từ ngày:</label>
-              <input 
-                type="date" 
-                value={chiStartDate}
-                onChange={e => setChiStartDate(e.target.value)}
-                className="border border-gray-200 rounded-lg px-3 py-1.5 text-sm outline-none focus:border-blue-500"
-              />
+        <div className="bg-white p-4 rounded-xl shadow-sm border border-gray-100 space-y-3">
+          <div className="flex flex-wrap gap-4 items-center justify-between">
+            <div className="flex flex-wrap items-center gap-4">
+              <div className="flex items-center gap-2">
+                <label className="text-sm text-gray-600">Từ ngày:</label>
+                <input 
+                  type="date" 
+                  value={chiStartDate}
+                  onChange={e => setChiStartDate(e.target.value)}
+                  className="border border-gray-200 rounded-lg px-3 py-1.5 text-sm outline-none focus:border-blue-500"
+                />
+              </div>
+              <div className="flex items-center gap-2">
+                <label className="text-sm text-gray-600">Đến ngày:</label>
+                <input 
+                  type="date" 
+                  value={chiEndDate}
+                  onChange={e => setChiEndDate(e.target.value)}
+                  className="border border-gray-200 rounded-lg px-3 py-1.5 text-sm outline-none focus:border-blue-500"
+                />
+              </div>
+              {(chiStartDate || chiEndDate || chiTypeFilter !== 'REAL_EXPENSE') && (
+                <button 
+                  onClick={() => { setChiStartDate(''); setChiEndDate(''); setChiTypeFilter('REAL_EXPENSE'); }}
+                  className="text-sm text-blue-600 hover:text-blue-700 font-medium"
+                >
+                  Đặt lại bộ lọc
+                </button>
+              )}
             </div>
             <div className="flex items-center gap-2">
-              <label className="text-sm text-gray-600">Đến ngày:</label>
-              <input 
-                type="date" 
-                value={chiEndDate}
-                onChange={e => setChiEndDate(e.target.value)}
-                className="border border-gray-200 rounded-lg px-3 py-1.5 text-sm outline-none focus:border-blue-500"
-              />
-            </div>
-            {(chiStartDate || chiEndDate) && (
               <button 
-                onClick={() => { setChiStartDate(''); setChiEndDate(''); }}
-                className="text-sm text-blue-600 hover:text-blue-700 font-medium"
+                onClick={exportChiToExcel}
+                className="flex items-center gap-2 bg-blue-600 text-white px-4 py-2 rounded-lg hover:bg-blue-700 transition-colors text-sm font-medium"
               >
-                Xóa lọc
+                <IconDownload className="w-4 h-4" /> Xuất Excel
               </button>
-            )}
+              <button 
+                onClick={() => setShowAddChiModal(true)}
+                className="flex items-center gap-2 bg-orange-600 text-white px-4 py-2 rounded-lg hover:bg-orange-700 transition-colors text-sm font-medium shadow-sm"
+              >
+                <IconPlus className="w-4 h-4" /> Thêm Chi
+              </button>
+            </div>
           </div>
-          <div className="flex items-center gap-2">
-            <button 
-              onClick={exportChiToExcel}
-              className="flex items-center gap-2 bg-blue-600 text-white px-4 py-2 rounded-lg hover:bg-blue-700 transition-colors text-sm font-medium"
-            >
-              <IconDownload className="w-4 h-4" /> Xuất Excel
-            </button>
-            <button 
-              onClick={() => setShowAddChiModal(true)}
-              className="flex items-center gap-2 bg-orange-600 text-white px-4 py-2 rounded-lg hover:bg-orange-700 transition-colors text-sm font-medium"
-            >
-              <IconPlus className="w-4 h-4" /> Thêm Chi
-            </button>
+
+          {/* Thanh phân loại danh sách Chi rõ ràng */}
+          <div className="flex flex-wrap gap-2 pt-2 border-t border-gray-100">
+            {filterTabs.map(tab => {
+              const active = chiTypeFilter === tab.id;
+              return (
+                <button
+                  key={tab.id}
+                  type="button"
+                  onClick={() => setChiTypeFilter(tab.id)}
+                  className={`px-3 py-1.5 rounded-lg text-xs sm:text-sm font-medium transition-all flex items-center gap-1.5 ${
+                    active
+                      ? 'bg-orange-600 text-white shadow-sm'
+                      : 'bg-gray-100 text-gray-600 hover:bg-gray-200'
+                  }`}
+                >
+                  <span>{tab.label}</span>
+                  <span
+                    className={`text-[11px] px-1.5 py-0.2 rounded-full ${
+                      active ? 'bg-white/25 text-white' : 'bg-white text-gray-500'
+                    }`}
+                  >
+                    {tab.count}
+                  </span>
+                </button>
+              );
+            })}
           </div>
         </div>
+
         <div className="bg-white rounded-xl shadow-sm border border-gray-100 overflow-hidden">
-          <div className="p-4 bg-orange-50 border-b border-orange-100 flex justify-between items-center">
-            <span className="font-bold text-orange-800 text-lg">Tổng Chi:</span>
-            <span className="font-bold text-orange-600 text-xl">{formatCurrency(chiList.reduce((sum, t) => sum + (t.purchaseAmount || t.paidAmount), 0))}</span>
+          <div
+            className={`p-4 border-b flex flex-wrap justify-between items-center gap-2 ${
+              chiTypeFilter === 'PARTNER_DEBT'
+                ? 'bg-purple-50 border-purple-100'
+                : 'bg-orange-50 border-orange-100'
+            }`}
+          >
+            <span
+              className={`font-bold text-sm sm:text-base ${
+                chiTypeFilter === 'PARTNER_DEBT' ? 'text-purple-900' : 'text-orange-900'
+              }`}
+            >
+              {summaryTitle}
+            </span>
+            <span
+              className={`font-bold text-xl ${
+                chiTypeFilter === 'PARTNER_DEBT' ? 'text-purple-700' : 'text-orange-600'
+              }`}
+            >
+              {formatCurrency(totalFilteredAmount)}
+            </span>
           </div>
           <div className="overflow-x-auto overflow-y-auto max-h-[70vh]">
             <table className="w-full text-[11px] md:text-sm text-left relative">
               <thead className="bg-gray-50 text-gray-600 font-medium border-b border-gray-100 sticky top-0 z-20">
                 <tr>
                   <th className="px-2 md:px-4 py-3 sticky left-0 bg-gray-50 z-30">Ngày</th>
-                  <th className="px-2 md:px-4 py-3 sticky left-16 md:left-24 bg-gray-50 z-30">Tên công trình</th>
+                  <th className="px-2 md:px-4 py-3">Phân loại</th>
+                  <th className="px-2 md:px-4 py-3">Tên công trình</th>
                   <th className="px-2 md:px-4 py-3">Hạng mục chi</th>
                   <th className="px-2 md:px-4 py-3">Nhà cung cấp</th>
                   <th className="px-2 md:px-4 py-3">Nội dung</th>
@@ -574,35 +778,62 @@ export default function FinanceTab({ currentUser }: FinanceTabProps) {
                 </tr>
               </thead>
               <tbody className="divide-y divide-gray-100">
-                {chiList.length > 0 && (
+                {filtered.length > 0 && (
                   <tr className="bg-orange-50/80 font-bold border-b-2 border-orange-200">
-                    <td colSpan={6} className="px-2 md:px-4 py-3 text-right text-gray-900 sticky left-0 z-10 bg-orange-50/80">Tổng cộng:</td>
-                    <td className="px-2 md:px-4 py-3 text-right text-orange-600">{formatCurrency(chiList.reduce((sum, t) => sum + (t.purchaseAmount || t.paidAmount), 0))}</td>
+                    <td colSpan={7} className="px-2 md:px-4 py-3 text-right text-gray-900 sticky left-0 z-10 bg-orange-50/80">Tổng cộng:</td>
+                    <td className="px-2 md:px-4 py-3 text-right text-orange-600">{formatCurrency(totalFilteredAmount)}</td>
                     <td className="px-2 md:px-4 py-3"></td>
                   </tr>
                 )}
-                {chiList.map(t => {
+                {filtered.map(({ tx: t, meta }) => {
                   const customer = customers.find(c => c.id === t.customerId);
                   const partner = partners.find(p => p.id === t.partnerId);
-                  const category = t.productId === 'INVENTORY_EXPORT' ? { name: 'Xuất kho' } : (products.find(p => p.id === t.productId) || financeCategories.find(c => c.id === t.productId));
+                  const category =
+                    t.productId === 'INVENTORY_EXPORT'
+                      ? { name: 'Xuất kho' }
+                      : t.productId === 'INVENTORY_IMPORT'
+                      ? { name: 'Nhập kho' }
+                      : products.find(p => p.id === t.productId) || financeCategories.find(c => c.id === t.productId);
+                  const isInventoryLinked = t.productId === 'INVENTORY_EXPORT' || t.productId === 'INVENTORY_IMPORT';
+
                   return (
                     <tr key={t.id} className="hover:bg-gray-50">
-                      <td className="px-2 md:px-4 py-3 text-gray-900 sticky left-0 bg-white z-10">{new Date(t.date).toLocaleDateString('vi-VN')}</td>
-                      <td className="px-2 md:px-4 py-3 font-medium text-gray-900 sticky left-16 md:left-24 bg-white z-10">{customer?.name || 'N/A'}</td>
-                      <td className="px-2 md:px-4 py-3 text-gray-600">{category?.name || 'N/A'}</td>
+                      <td className="px-2 md:px-4 py-3 text-gray-900 sticky left-0 bg-white z-10 whitespace-nowrap">
+                        {new Date(t.date).toLocaleDateString('vi-VN')}
+                      </td>
+                      <td className="px-2 md:px-4 py-3 whitespace-nowrap">
+                        <span className={`px-2 py-0.5 rounded-full text-[11px] font-semibold ${meta.badgeClass}`}>
+                          {meta.label}
+                        </span>
+                      </td>
+                      <td className="px-2 md:px-4 py-3 font-medium text-gray-900">{customer?.name || '-'}</td>
+                      <td className="px-2 md:px-4 py-3 text-gray-600">{category?.name || '-'}</td>
                       <td className="px-2 md:px-4 py-3 text-gray-600">{partner?.name || '-'}</td>
-                      <td className="px-2 md:px-4 py-3 text-gray-600">{t.content || '-'}</td>
-                      <td className="px-2 md:px-4 py-3 text-gray-600">{t.executor || 'N/A'}</td>
-                      <td className="px-2 md:px-4 py-3 text-right text-orange-600 font-medium">{formatCurrency(t.purchaseAmount || t.paidAmount)}</td>
+                      <td className="px-2 md:px-4 py-3 text-gray-600">{t.content || t.note || '-'}</td>
+                      <td className="px-2 md:px-4 py-3 text-gray-600">{t.executor || '-'}</td>
+                      <td className="px-2 md:px-4 py-3 text-right text-orange-600 font-medium whitespace-nowrap">
+                        {formatCurrency(meta.amount)}
+                      </td>
                       <td className="px-2 md:px-4 py-3 text-center">
-                        <div className="flex items-center justify-center gap-2">
-                          <button onClick={() => setEditingChi(t)} className="text-blue-600 hover:text-blue-800 p-1"><IconEdit className="w-4 h-4" /></button>
-                          <button onClick={() => { if(window.confirm('Xóa bản ghi này?')) apiDeletePartnerTransaction(t.id); }} className="text-red-600 hover:text-red-800 p-1"><IconTrash className="w-4 h-4" /></button>
-                        </div>
+                        {isInventoryLinked ? (
+                          <span className="text-[11px] text-gray-400 italic">Tại Kho</span>
+                        ) : (
+                          <div className="flex items-center justify-center gap-2">
+                            <button onClick={() => setEditingChi(t)} className="text-blue-600 hover:text-blue-800 p-1" title="Sửa"><IconEdit className="w-4 h-4" /></button>
+                            <button onClick={() => { if(window.confirm('Xóa bản ghi này?')) apiDeletePartnerTransaction(t.id); }} className="text-red-600 hover:text-red-800 p-1" title="Xóa"><IconTrash className="w-4 h-4" /></button>
+                          </div>
+                        )}
                       </td>
                     </tr>
                   );
                 })}
+                {filtered.length === 0 && (
+                  <tr>
+                    <td colSpan={9} className="px-4 py-8 text-center text-gray-500">
+                      Chưa có bản ghi nào trong mục này.
+                    </td>
+                  </tr>
+                )}
               </tbody>
             </table>
           </div>
@@ -610,6 +841,44 @@ export default function FinanceTab({ currentUser }: FinanceTabProps) {
       </div>
     );
   };
+
+  // Tính giá trị Tồn Kho hiện tại (đồng bộ 100% với tab Kho)
+  const sortInventoryTxByLatest = (a: InventoryTransaction, b: InventoryTransaction) =>
+    new Date(b.date).getTime() - new Date(a.date).getTime() ||
+    new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime();
+
+  const totalInventoryValue = inventoryItems.reduce((totalSum, item) => {
+    const itemTxs = inventoryTransactions.filter(t => t.itemId === item.id);
+    const imports = itemTxs.filter(t => t.type === 'IMPORT');
+    const exports = itemTxs.filter(t => t.type === 'EXPORT');
+
+    const totalImportQty = imports.reduce((sum, t) => sum + t.quantity, 0);
+    const totalExportQty = exports.reduce((sum, t) => sum + t.quantity, 0);
+    const stock = Math.round((totalImportQty - totalExportQty) * 100) / 100;
+
+    const latestImport = [...imports].sort(sortInventoryTxByLatest)[0];
+    const unitPrice = latestImport ? latestImport.unitPrice : 0;
+
+    return totalSum + stock * unitPrice;
+  }, 0);
+
+  // Phương án 2: TỔNG DOANH THU (Tiền sạch cầm về) = Tổng Thu - Tổng Chi Phí Thực (Chi CT + Chi Chung Cty) - Tồn Kho
+  // (Không cộng trùng lệnh Trả nợ đối tác và Nhập kho)
+  let overallThuTx = customerTransactions.filter(t => t.paidAmount > 0);
+  if (summaryStartDate) overallThuTx = overallThuTx.filter(t => t.date >= summaryStartDate);
+  if (summaryEndDate) overallThuTx = overallThuTx.filter(t => t.date <= summaryEndDate);
+  const totalOverallThu = overallThuTx.reduce((sum, t) => sum + t.paidAmount, 0);
+
+  let overallRealChiTx = partnerTransactions
+    .map(t => ({ tx: t, meta: classifyChiTx(t) }))
+    .filter(item => item.meta.isRealExpense && item.meta.amount > 0);
+  if (summaryStartDate) overallRealChiTx = overallRealChiTx.filter(item => item.tx.date >= summaryStartDate);
+  if (summaryEndDate) overallRealChiTx = overallRealChiTx.filter(item => item.tx.date <= summaryEndDate);
+  const totalRealExpense = overallRealChiTx.reduce((sum, item) => sum + item.meta.amount, 0);
+
+  const totalGiaTriHD = reportData.reduce((sum, r) => sum + r.giaTriHD, 0);
+  const totalLoiNhuan = reportData.reduce((sum, r) => sum + r.loiNhuan, 0);
+  const tongDoanhThu = totalOverallThu - totalRealExpense - totalInventoryValue;
 
   return (
     <div className="p-4 md:p-6 max-w-7xl mx-auto space-y-6 relative pb-24">
@@ -620,15 +889,46 @@ export default function FinanceTab({ currentUser }: FinanceTabProps) {
         </div>
       </div>
 
-      {/* Summary Metrics */}
-      <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-        <div className="bg-gradient-to-r from-blue-500 to-blue-600 rounded-full p-6 shadow-lg flex flex-col items-center justify-center text-white transform transition-transform hover:scale-[1.02]">
-          <span className="text-blue-100 text-sm md:text-base font-medium uppercase tracking-wider mb-1">Tổng giá trị HĐ (hiệu chỉnh)</span>
-          <span className="text-2xl md:text-4xl font-black">{formatCurrency(reportData.reduce((sum, r) => sum + r.giaTriHD, 0))}</span>
+      {/* Summary Metrics: 1 Hero Card (Tổng Doanh Thu) + 3 Cards Aligned in 1 Row */}
+      <div className="space-y-4">
+        {/* Ô nổi bật nhất: TỔNG DOANH THU = Tổng thu - Tổng chi - Tồn kho */}
+        <div className="bg-gradient-to-r from-emerald-500 via-green-600 to-emerald-600 rounded-3xl p-6 md:p-8 shadow-xl shadow-emerald-500/20 flex flex-col items-center justify-center text-white border border-emerald-400/30 transform transition-transform hover:scale-[1.01]">
+          <span className="text-emerald-50 text-sm md:text-lg font-bold uppercase tracking-widest mb-1.5">
+            TỔNG DOANH THU
+          </span>
+          <span className="text-3xl sm:text-4xl md:text-5xl font-black tracking-tight text-center">
+            {formatCurrency(tongDoanhThu)}
+          </span>
         </div>
-        <div className="bg-gradient-to-r from-indigo-500 to-indigo-600 rounded-full p-6 shadow-lg flex flex-col items-center justify-center text-white transform transition-transform hover:scale-[1.02]">
-          <span className="text-indigo-100 text-sm md:text-base font-medium uppercase tracking-wider mb-1">Tổng lợi nhuận</span>
-          <span className="text-2xl md:text-4xl font-black">{formatCurrency(reportData.reduce((sum, r) => sum + r.loiNhuan, 0))}</span>
+
+        {/* 3 ô còn lại xếp cùng 1 hàng */}
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+          <div className="bg-gradient-to-r from-blue-500 to-blue-600 rounded-2xl p-5 shadow-md flex flex-col items-center justify-center text-white transform transition-transform hover:scale-[1.02]">
+            <span className="text-blue-100 text-xs md:text-sm font-semibold uppercase tracking-wider mb-1 text-center">
+              Tổng giá trị HĐ (hiệu chỉnh)
+            </span>
+            <span className="text-xl md:text-2xl lg:text-3xl font-black text-center">
+              {formatCurrency(totalGiaTriHD)}
+            </span>
+          </div>
+
+          <div className="bg-gradient-to-r from-indigo-500 to-indigo-600 rounded-2xl p-5 shadow-md flex flex-col items-center justify-center text-white transform transition-transform hover:scale-[1.02]">
+            <span className="text-indigo-100 text-xs md:text-sm font-semibold uppercase tracking-wider mb-1 text-center">
+              Tổng lợi nhuận
+            </span>
+            <span className="text-xl md:text-2xl lg:text-3xl font-black text-center">
+              {formatCurrency(totalLoiNhuan)}
+            </span>
+          </div>
+
+          <div className="bg-gradient-to-r from-amber-500 to-orange-500 rounded-2xl p-5 shadow-md flex flex-col items-center justify-center text-white transform transition-transform hover:scale-[1.02]">
+            <span className="text-amber-100 text-xs md:text-sm font-semibold uppercase tracking-wider mb-1 text-center">
+              Tồn kho
+            </span>
+            <span className="text-xl md:text-2xl lg:text-3xl font-black text-center">
+              {formatCurrency(totalInventoryValue)}
+            </span>
+          </div>
         </div>
       </div>
 
@@ -676,6 +976,7 @@ export default function FinanceTab({ currentUser }: FinanceTabProps) {
           partners={partners}
           products={products}
           financeCategories={financeCategories.filter(c => c.type === 'CHI')}
+          partnerTransactions={partnerTransactions}
           initialData={editingChi}
         />
       )}
@@ -990,109 +1291,142 @@ function AddThuModal({ onClose, currentUser, customers, paymentCategories, finan
   );
 }
 
-function FinanceCategorySelect({ 
-  products, 
-  financeCategories, 
-  value, 
+type ChiExpenseMode = 'PARTNER_MATERIAL' | 'PROJECT_DIRECT' | 'COMPANY_GENERAL' | 'PARTNER_DEBT';
+
+function SingleGroupCategorySelect({
+  mode,
+  products,
+  financeCategories,
+  value,
   onChange,
   onEdit,
   onDelete
-}: { 
-  products: any[], 
-  financeCategories: any[], 
-  value: string, 
-  onChange: (val: string) => void,
-  onEdit: (cat: any) => void,
-  onDelete: (id: string) => void
+}: {
+  mode: ChiExpenseMode;
+  products: any[];
+  financeCategories: any[];
+  value: string;
+  onChange: (val: string) => void;
+  onEdit: (cat: any) => void;
+  onDelete: (id: string) => void;
 }) {
   const [isOpen, setIsOpen] = useState(false);
+  const [searchTerm, setSearchTerm] = useState('');
   const wrapperRef = React.useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     function handleClickOutside(event: MouseEvent) {
       if (wrapperRef.current && !wrapperRef.current.contains(event.target as Node)) {
         setIsOpen(false);
+        setSearchTerm('');
       }
     }
     document.addEventListener("mousedown", handleClickOutside);
     return () => document.removeEventListener("mousedown", handleClickOutside);
   }, []);
 
-  const selectedProduct = products.find(p => p.id === value);
-  const selectedCategory = financeCategories.find(c => c.id === value);
-  const selectedName = selectedProduct ? selectedProduct.name : (selectedCategory ? selectedCategory.name : '-- Chọn hạng mục --');
+  const isPartnerMaterial = mode === 'PARTNER_MATERIAL';
+  const sourceList = isPartnerMaterial ? products : financeCategories;
+  const selectedItem = sourceList.find((item: any) => item.id === value);
+  const placeholderText = isPartnerMaterial ? '-- Chọn vật tư / hàng hóa đối tác --' : '-- Chọn hạng mục chi --';
+  const filteredList = sourceList.filter((item: any) =>
+    item.name.toLowerCase().includes(searchTerm.toLowerCase())
+  );
 
   return (
-    <div className="relative flex-1" ref={wrapperRef}>
-      <div 
+    <div className="relative flex-1 min-w-0" ref={wrapperRef}>
+      <div
         className="w-full border border-gray-300 rounded-xl px-4 py-2.5 outline-none focus-within:border-blue-500 bg-white flex items-center justify-between cursor-pointer min-h-[46px]"
         onClick={() => setIsOpen(!isOpen)}
       >
-        <div className={`truncate pr-4 ${value ? "text-gray-900" : "text-gray-500"}`}>{selectedName}</div>
-        <svg className="w-4 h-4 text-gray-500 shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M19 9l-7 7-7-7"></path></svg>
+        <div className={`truncate pr-4 ${selectedItem ? 'text-gray-900 font-medium' : 'text-gray-500'}`}>
+          {selectedItem ? selectedItem.name : placeholderText}
+        </div>
+        <svg className="w-4 h-4 text-gray-500 shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+          <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M19 9l-7 7-7-7"></path>
+        </svg>
       </div>
+
       {isOpen && (
-        <div className="absolute z-50 w-full mt-1 bg-white border border-gray-200 rounded-xl shadow-lg max-h-60 overflow-y-auto">
-          <ul>
-            <li 
-              className="px-4 py-2 hover:bg-gray-50 cursor-pointer text-gray-500 italic"
-              onClick={() => { onChange(''); setIsOpen(false); }}
+        <div className="absolute z-50 w-full mt-1 bg-white border border-gray-200 rounded-xl shadow-xl max-h-64 flex flex-col overflow-hidden">
+          <div className="p-2 bg-gray-50 border-b border-gray-100 shrink-0">
+            <input
+              autoFocus
+              type="text"
+              value={searchTerm}
+              onChange={e => setSearchTerm(e.target.value)}
+              placeholder="Tìm nhanh hạng mục..."
+              className="w-full border border-gray-200 rounded-lg px-3 py-1.5 text-sm bg-white outline-none focus:border-blue-500"
+            />
+          </div>
+          <ul className="overflow-y-auto flex-1">
+            <li
+              className="px-4 py-2 hover:bg-gray-50 cursor-pointer text-gray-500 italic text-sm border-b border-gray-100"
+              onClick={() => {
+                onChange('');
+                setSearchTerm('');
+                setIsOpen(false);
+              }}
             >
-              -- Chọn hạng mục --
+              {placeholderText}
             </li>
-            
-            <li className="px-3 pt-2 pb-1 text-xs font-bold text-gray-400 uppercase tracking-wider bg-gray-50 sticky top-0">
-              Danh mục hàng hóa (Đối tác)
-            </li>
-            {products.map(p => (
-              <li 
-                key={p.id}
-                className="px-4 py-2 hover:bg-gray-50 cursor-pointer text-gray-900"
-                onClick={() => { onChange(p.id); setIsOpen(false); }}
-              >
-                {p.name}
-              </li>
-            ))}
-            
-            <li className="px-3 pt-2 pb-1 text-xs font-bold text-gray-400 uppercase tracking-wider bg-gray-50 sticky top-0">
-              Hạng mục độc lập (Tài chính)
-            </li>
-            {financeCategories.map(c => (
-              <li 
-                key={c.id}
-                className="px-4 py-2 hover:bg-gray-50 flex items-center justify-between group"
-              >
-                <div 
-                  className="flex-1 cursor-pointer text-gray-900"
-                  onClick={() => { onChange(c.id); setIsOpen(false); }}
+
+            {filteredList.length > 0 ? (
+              filteredList.map((item: any) => (
+                <li
+                  key={item.id}
+                  className={`px-4 py-2.5 hover:bg-blue-50 flex items-center justify-between group ${
+                    value === item.id ? 'bg-blue-50 font-semibold text-blue-700' : 'text-gray-900'
+                  }`}
                 >
-                    {c.name}
-                </div>
-                <div className="flex gap-1 ml-2">
-                    <button 
-                      type="button"
-                      onClick={(e) => { e.stopPropagation(); onEdit(c); setIsOpen(false); }}
-                      className="p-1 rounded bg-yellow-50 text-yellow-600 hover:bg-yellow-100"
-                      title="Sửa"
-                    >
-                      <IconEdit className="w-4 h-4" />
-                    </button>
-                    <button 
-                      type="button"
-                      onClick={async (e) => { 
-                         e.stopPropagation(); 
-                         if(window.confirm('Bạn có chắc chắn muốn xóa hạng mục này?')) {
-                            onDelete(c.id); 
-                         }
-                      }}
-                      className="p-1 rounded bg-red-50 text-red-600 hover:bg-red-100"
-                      title="Xóa"
-                    >
-                      <IconTrash className="w-4 h-4" />
-                    </button>
-                </div>
+                  <div
+                    className="flex-1 cursor-pointer text-sm truncate"
+                    onClick={() => {
+                      onChange(item.id);
+                      setSearchTerm('');
+                      setIsOpen(false);
+                    }}
+                  >
+                    {item.name}
+                  </div>
+                  {!isPartnerMaterial && (
+                    <div className="flex gap-1 ml-2 shrink-0">
+                      <button
+                        type="button"
+                        onClick={e => {
+                          e.stopPropagation();
+                          onEdit(item);
+                          setIsOpen(false);
+                        }}
+                        className="p-1 rounded bg-yellow-50 text-yellow-600 hover:bg-yellow-100"
+                        title="Sửa"
+                      >
+                        <IconEdit className="w-4 h-4" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={e => {
+                          e.stopPropagation();
+                          if (window.confirm('Bạn có chắc chắn muốn xóa hạng mục này?')) {
+                            onDelete(item.id);
+                          }
+                        }}
+                        className="p-1 rounded bg-red-50 text-red-600 hover:bg-red-100"
+                        title="Xóa"
+                      >
+                        <IconTrash className="w-4 h-4" />
+                      </button>
+                    </div>
+                  )}
+                </li>
+              ))
+            ) : (
+              <li className="px-4 py-3 text-sm text-gray-500">
+                {isPartnerMaterial
+                  ? 'Chưa có vật tư nào (thêm tại tab Đối tác -> Danh mục hàng hóa)'
+                  : 'Chưa có hạng mục nào (bấm nút + bên cạnh để thêm)'}
               </li>
-            ))}
+            )}
           </ul>
         </div>
       )}
@@ -1100,7 +1434,27 @@ function FinanceCategorySelect({
   );
 }
 
-function AddChiModal({ onClose, currentUser, customers, partners, products, financeCategories, initialData }: any) {
+function AddChiModal({
+  onClose,
+  currentUser,
+  customers,
+  partners,
+  products,
+  financeCategories,
+  partnerTransactions = [],
+  initialData
+}: any) {
+  const detectInitialMode = (): ChiExpenseMode => {
+    if (!initialData) return 'PARTNER_MATERIAL';
+    if (products.some((p: any) => p.id === initialData.productId)) return 'PARTNER_MATERIAL';
+    if (!initialData.customerId && initialData.partnerId && (initialData.paidAmount || 0) > 0 && (initialData.purchaseAmount || 0) === 0) {
+      return 'PARTNER_DEBT';
+    }
+    if (initialData.customerId) return 'PROJECT_DIRECT';
+    return 'COMPANY_GENERAL';
+  };
+
+  const [expenseMode, setExpenseMode] = useState<ChiExpenseMode>(detectInitialMode);
   const [date, setDate] = useState(initialData?.date || new Date().toISOString().split('T')[0]);
   const [amount, setAmount] = useState((initialData?.purchaseAmount || initialData?.paidAmount)?.toString() || '');
   const [productId, setProductId] = useState(initialData?.productId || '');
@@ -1108,7 +1462,7 @@ function AddChiModal({ onClose, currentUser, customers, partners, products, fina
   const [partnerId, setPartnerId] = useState(initialData?.partnerId || '');
   const [content, setContent] = useState(initialData?.content || '');
   const [executor, setExecutor] = useState(initialData?.executor || currentUser.name);
-  const [note, setNote] = useState(initialData?.note || '');
+  const [note] = useState(initialData?.note || '');
   const [isPaidDirectly, setIsPaidDirectly] = useState(() => {
     if (initialData?.purchaseAmount > 0 && initialData?.paidAmount === initialData?.purchaseAmount) return true;
     return false;
@@ -1119,65 +1473,117 @@ function AddChiModal({ onClose, currentUser, customers, partners, products, fina
   const [editingFinanceCategory, setEditingFinanceCategory] = useState<FinanceCategory | null>(null);
   const [editingCategoryName, setEditingCategoryName] = useState('');
 
+  const handleSwitchMode = (nextMode: ChiExpenseMode) => {
+    setExpenseMode(nextMode);
+    setShowAddCategory(false);
+    setEditingFinanceCategory(null);
+
+    const wasPartnerMat = expenseMode === 'PARTNER_MATERIAL';
+    const nextIsPartnerMat = nextMode === 'PARTNER_MATERIAL';
+    if (wasPartnerMat !== nextIsPartnerMat) {
+      setProductId('');
+    }
+    if (nextMode === 'PROJECT_DIRECT') {
+      setPartnerId('');
+    } else if (nextMode === 'COMPANY_GENERAL') {
+      setCustomerId('');
+      setPartnerId('');
+    } else if (nextMode === 'PARTNER_DEBT') {
+      setCustomerId('');
+    }
+  };
+
+  // Tính công nợ hiện tại của đối tác đang chọn (dành cho mục Trả nợ Đối tác)
+  const selectedPartnerDebt = (() => {
+    if (!partnerId) return 0;
+    const p = partners.find((x: Partner) => x.id === partnerId);
+    if (!p) return 0;
+    const txs = partnerTransactions.filter((t: PartnerTransaction) => t.partnerId === partnerId && t.id !== initialData?.id);
+    const totalBuy = txs.reduce((s: number, t: PartnerTransaction) => s + (t.purchaseAmount || 0), 0);
+    const totalPaid = txs.reduce((s: number, t: PartnerTransaction) => s + (t.paidAmount || 0), 0);
+    return (p.initialDebt || 0) + totalBuy - totalPaid;
+  })();
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!productId) {
-      alert("Vui lòng chọn hạng mục chi");
+    const numAmount = Number(amount) || 0;
+    if (numAmount <= 0) {
+      alert('Vui lòng nhập số tiền lớn hơn 0.');
       return;
     }
 
-    const isProductCategory = products.some((p: any) => p.id === productId);
-    const isFinanceCategory = financeCategories.some((c: any) => c.id === productId);
-
-    if (isProductCategory) {
-      if (!customerId || !partnerId) {
-        alert("Vui lòng chọn Công trình và Nhà cung cấp cho danh mục hàng hóa.");
-        return;
-      }
-    } else if (isFinanceCategory) {
-      if (customerId && partnerId) {
-        alert("Đối với Hạng mục độc lập, vui lòng chỉ chọn MỘT TRONG HAI (Công trình hoặc Đối tác), hoặc để trống cả hai, theo Hướng Dẫn Thực Hiện.");
-        return;
-      }
+    if (!productId) {
+      alert(expenseMode === 'PARTNER_MATERIAL' ? 'Vui lòng chọn vật tư / hàng hóa đối tác.' : 'Vui lòng chọn hạng mục chi.');
+      return;
     }
 
+    if (expenseMode === 'PARTNER_MATERIAL' && (!customerId || !partnerId)) {
+      alert('Mục "Vật tư đối tác" bắt buộc chọn đầy đủ Tên Công Trình và Chọn Đối Tác.');
+      return;
+    }
+
+    if (expenseMode === 'PROJECT_DIRECT' && !customerId) {
+      alert('Mục "Chi trực tiếp Công trình" bắt buộc chọn Tên Công Trình.');
+      return;
+    }
+
+    if (expenseMode === 'PARTNER_DEBT' && !partnerId) {
+      alert('Mục "Trả nợ Đối tác" bắt buộc chọn Đối Tác cần thanh toán.');
+      return;
+    }
+
+    let finalCustomerId = '';
+    let finalPartnerId = '';
     let finalPurchaseAmount = 0;
     let finalPaidAmount = 0;
 
-    if (isProductCategory) {
-      finalPurchaseAmount = Number(amount) || 0;
+    if (expenseMode === 'PARTNER_MATERIAL') {
+      finalCustomerId = customerId;
+      finalPartnerId = partnerId;
+      finalPurchaseAmount = numAmount;
       if (isPaidDirectly) {
-        finalPaidAmount = finalPurchaseAmount;
+        finalPaidAmount = numAmount;
       } else {
         const wasProductCategory = products.some((p: any) => p.id === initialData?.productId);
-        finalPaidAmount = (wasProductCategory && initialData?.paidAmount !== initialData?.purchaseAmount) ? (initialData?.paidAmount || 0) : 0;
+        finalPaidAmount =
+          wasProductCategory && initialData?.paidAmount !== initialData?.purchaseAmount
+            ? initialData?.paidAmount || 0
+            : 0;
       }
-    } else if (isFinanceCategory) {
-      if (partnerId) {
-        finalPaidAmount = Number(amount) || 0;
-        finalPurchaseAmount = 0;
-      } else {
-        finalPurchaseAmount = Number(amount) || 0;
-        finalPaidAmount = 0;
-      }
+    } else if (expenseMode === 'PROJECT_DIRECT') {
+      finalCustomerId = customerId;
+      finalPartnerId = '';
+      finalPurchaseAmount = numAmount;
+      finalPaidAmount = 0;
+    } else if (expenseMode === 'COMPANY_GENERAL') {
+      finalCustomerId = '';
+      finalPartnerId = '';
+      finalPurchaseAmount = numAmount;
+      finalPaidAmount = 0;
+    } else if (expenseMode === 'PARTNER_DEBT') {
+      finalCustomerId = '';
+      finalPartnerId = partnerId;
+      finalPurchaseAmount = 0;
+      finalPaidAmount = numAmount;
     }
 
     const tx: PartnerTransaction = {
       id: initialData?.id || Date.now().toString(),
       companyId: currentUser.companyId,
-      partnerId,
+      partnerId: finalPartnerId,
       productId,
-      customerId,
+      customerId: finalCustomerId,
       content,
       executor,
       date,
-      quantity: initialData?.quantity || 1, // Default quantity 1 for CHI
+      quantity: initialData?.quantity || 1,
       purchaseAmount: finalPurchaseAmount,
       paidAmount: finalPaidAmount,
       note,
       createdAt: initialData?.createdAt || new Date().toISOString(),
       createdBy: initialData?.createdBy || currentUser.id
     };
+
     if (initialData) await apiUpdatePartnerTransaction(tx);
     else await apiAddPartnerTransaction(tx);
     onClose();
@@ -1198,132 +1604,299 @@ function AddChiModal({ onClose, currentUser, customers, partners, products, fina
     setNewCategoryName('');
   };
 
+  const modeCards: {
+    id: ChiExpenseMode;
+    title: string;
+    subtitle: string;
+    activeStyle: string;
+  }[] = [
+    {
+      id: 'PARTNER_MATERIAL',
+      title: 'Vật tư đối tác',
+      subtitle: 'Lấy hàng đối tác chi cho CT',
+      activeStyle: 'border-orange-500 bg-orange-50 text-orange-900 ring-2 ring-orange-200'
+    },
+    {
+      id: 'PROJECT_DIRECT',
+      title: 'Chi trực tiếp Công trình',
+      subtitle: 'Chi phí CT không qua đối tác',
+      activeStyle: 'border-blue-500 bg-blue-50 text-blue-900 ring-2 ring-blue-200'
+    },
+    {
+      id: 'COMPANY_GENERAL',
+      title: 'Chi chung Công ty',
+      subtitle: 'Điện nước, văn phòng, chi khác',
+      activeStyle: 'border-emerald-500 bg-emerald-50 text-emerald-900 ring-2 ring-emerald-200'
+    },
+    {
+      id: 'PARTNER_DEBT',
+      title: 'Trả nợ Đối tác',
+      subtitle: 'Thanh toán công nợ nhà cung cấp',
+      activeStyle: 'border-purple-500 bg-purple-50 text-purple-900 ring-2 ring-purple-200'
+    }
+  ];
+
   return (
     <div className="fixed inset-0 bg-black/60 backdrop-blur-sm flex items-center justify-center z-50 p-2 sm:p-4 animate-in fade-in duration-200">
-      <div className="flex flex-col lg:flex-row gap-4 w-full max-w-5xl h-full lg:h-auto max-h-[95vh] sm:max-h-[90vh]">
-        {/* Hướng Dẫn Thực Hiện - Left Side on Desktop */}
-        <div className="bg-blue-50 border border-blue-200 rounded-2xl p-4 sm:p-6 text-sm text-blue-900 shadow-xl hidden lg:block w-1/3 overflow-y-auto">
-          <h4 className="font-bold text-lg text-blue-800 mb-4">Hướng Dẫn Thực Hiện:</h4>
-          <ol className="list-decimal list-outside ml-4 space-y-4 leading-relaxed">
-            <li>Lấy vật tư đối tác chi cho công trình. Phải chọn vào <strong>Danh mục hàng hóa (Đối tác)</strong> lúc này ứng dụng bắt buộc phải chọn <strong>Tên Công Trình</strong> và <strong>Tên Đối Tác</strong> mới cho cập nhật chi để tránh nhầm lẫn.</li>
-            <li>Chi cho công trình nhưng không lấy vật tư đối tác. Chọn hạng mục chi trong mục <strong>Hạng mục độc lập (Tài chính)</strong>, chọn <strong>Tên Công Trình</strong> và KHÔNG chọn Tên Đối Tác.</li>
-            <li>Chi trả nợ đối tác. Chọn hạng mục chi trong mục <strong>Hạng mục độc lập (Tài chính)</strong>, chọn <strong>Tên Đối Tác</strong> và KHÔNG chọn Tên Công Trình.</li>
-            <li>Chi khoản khác. Chọn hạng mục chi trong mục <strong>Hạng mục độc lập (Tài chính)</strong>, bỏ chọn các ô còn lại và cập nhật thêm chi.</li>
-          </ol>
+      <div className="bg-white rounded-2xl w-full max-w-2xl overflow-hidden shadow-2xl animate-in zoom-in-95 duration-200 flex flex-col max-h-[95vh] sm:max-h-[92vh]">
+        <div className="p-4 border-b border-gray-100 flex justify-between items-center bg-gray-50 shrink-0">
+          <div>
+            <h3 className="font-bold text-lg text-gray-900">{initialData ? 'Sửa Phiếu Chi' : 'Thêm Phiếu Chi'}</h3>
+            <p className="text-xs text-gray-500">Chọn đúng loại chi bên dưới để hiển thị trường nhập phù hợp</p>
+          </div>
+          <button onClick={onClose} className="text-gray-400 hover:text-gray-600 p-2 hover:bg-gray-200 rounded-full transition-all">
+            <IconX className="w-6 h-6" />
+          </button>
         </div>
 
-        {/* Form Container - Right Side on Desktop */}
-        <div className="bg-white rounded-2xl w-full lg:w-2/3 overflow-hidden shadow-2xl animate-in zoom-in-95 duration-200 flex flex-col flex-1 h-full lg:h-auto max-h-[95vh] sm:max-h-[90vh]">
-          <div className="p-4 border-b border-gray-100 flex justify-between items-center bg-gray-50 shrink-0">
-            <h3 className="font-bold text-lg text-gray-900">{initialData ? 'Sửa Chi' : 'Thêm Chi'}</h3>
-            <button onClick={onClose} className="text-gray-400 hover:text-gray-600 p-2 hover:bg-gray-200 rounded-full transition-all">
-              <IconX className="w-6 h-6" />
-            </button>
+        <div className="p-4 sm:p-6 overflow-y-auto flex-1 space-y-5">
+          {/* 4 Nút chọn nhanh Loại Chi */}
+          <div>
+            <label className="block text-xs font-bold uppercase tracking-wider text-gray-500 mb-2">
+              Loại phiếu chi
+            </label>
+            <div className="grid grid-cols-2 gap-2.5">
+              {modeCards.map(card => {
+                const isActive = expenseMode === card.id;
+                return (
+                  <button
+                    key={card.id}
+                    type="button"
+                    onClick={() => handleSwitchMode(card.id)}
+                    className={`text-left p-3 rounded-xl border transition-all ${
+                      isActive
+                        ? card.activeStyle
+                        : 'border-gray-200 bg-white text-gray-700 hover:border-gray-300 hover:bg-gray-50'
+                    }`}
+                  >
+                    <div className="font-bold text-sm leading-snug">{card.title}</div>
+                    <div className={`text-[11px] mt-0.5 ${isActive ? 'opacity-85' : 'text-gray-400'}`}>
+                      {card.subtitle}
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
           </div>
-          <div className="p-4 sm:p-6 overflow-y-auto flex-1">
-            {/* Show this on mobile only */}
-            <div className="lg:hidden bg-blue-50 border border-blue-200 rounded-xl p-3 sm:p-4 mb-4 text-xs sm:text-sm text-blue-900 space-y-2 leading-relaxed">
-              <h4 className="font-bold text-blue-800">Hướng Dẫn Thực Hiện:</h4>
-              <ol className="list-decimal list-outside ml-4 space-y-1">
-                <li>Lấy vật tư đối tác chi cho công trình. Phải chọn vào <strong>Danh mục hàng hóa (Đối tác)</strong> lúc này ứng dụng bắt buộc phải chọn <strong>Tên Công Trình</strong> và <strong>Tên Đối Tác</strong> mới cho cập nhật chi để tránh nhầm lẫn.</li>
-                <li>Chi cho công trình nhưng không lấy vật tư đối tác. Chọn hạng mục chi trong mục <strong>Hạng mục độc lập (Tài chính)</strong>, chọn <strong>Tên Công Trình</strong> và KHÔNG chọn Tên Đối Tác.</li>
-                <li>Chi trả nợ đối tác. Chọn hạng mục chi trong mục <strong>Hạng mục độc lập (Tài chính)</strong>, chọn <strong>Tên Đối Tác</strong> và KHÔNG chọn Tên Công Trình.</li>
-                <li>Chi khoản khác. Chọn hạng mục chi trong mục <strong>Hạng mục độc lập (Tài chính)</strong>, bỏ chọn các ô còn lại và cập nhật thêm chi.</li>
-              </ol>
-            </div>
-            <form id="chi-form" onSubmit={handleSubmit} className="space-y-4">
-            <div>
-              <label className="block text-sm font-medium text-gray-700 mb-1">Ngày</label>
-              <input type="date" value={date} onChange={e => setDate(e.target.value)} className="w-full border border-gray-300 rounded-xl px-4 py-2.5 outline-none focus:border-blue-500" required />
-            </div>
-            <CurrencyInput label="Số tiền" value={amount} onChange={setAmount} required={true} />
-            <div>
-              <label className="block text-sm font-medium text-gray-700 mb-1">Hạng mục chi</label>
-              <div className="flex gap-2 relative">
-                <FinanceCategorySelect 
-                   products={products}
-                   financeCategories={financeCategories}
-                   value={productId}
-                   onChange={(val) => { setProductId(val); setEditingFinanceCategory(null); }}
-                   onEdit={(cat) => {
-                      setEditingFinanceCategory(cat);
-                      setEditingCategoryName(cat.name);
-                   }}
-                   onDelete={async (id) => {
-                      await apiDeleteFinanceCategory(id);
-                      if (productId === id) setProductId('');
-                   }}
+
+          <form id="chi-form" onSubmit={handleSubmit} className="space-y-4">
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+              <div>
+                <label className="block text-sm font-medium text-gray-700 mb-1">Ngày chi</label>
+                <input
+                  type="date"
+                  value={date}
+                  onChange={e => setDate(e.target.value)}
+                  className="w-full border border-gray-300 rounded-xl px-4 py-2.5 outline-none focus:border-blue-500"
+                  required
                 />
-                <button type="button" onClick={() => setShowAddCategory(!showAddCategory)} className="px-3 bg-blue-50 text-blue-600 rounded-xl border border-blue-100 hover:bg-blue-100"><IconPlus className="w-5 h-5" /></button>
               </div>
-              {showAddCategory && (
-                <div className="mt-2 flex gap-2">
-                  <input type="text" placeholder="Tên hạng mục mới..." value={newCategoryName} onChange={e => setNewCategoryName(e.target.value)} className="flex-1 border border-gray-300 rounded-lg px-3 py-2 text-sm outline-none focus:border-blue-500" />
-                  <button type="button" onClick={handleAddCategory} className="bg-blue-600 text-white px-3 py-2 rounded-lg text-sm font-medium hover:bg-blue-700">Lưu</button>
-                </div>
-              )}
-              {editingFinanceCategory && (
-                <div className="mt-2 flex gap-2">
-                  <input type="text" placeholder="Đổi tên hạng mục..." value={editingCategoryName} onChange={e => setEditingCategoryName(e.target.value)} className="flex-1 border border-gray-300 rounded-lg px-3 py-2 text-sm outline-none focus:border-yellow-500" />
-                  <button type="button" onClick={async () => {
-                    if (editingCategoryName.trim()) {
-                       await apiUpdateFinanceCategory({...editingFinanceCategory, name: editingCategoryName.trim()});
-                       setEditingFinanceCategory(null);
-                    }
-                  }} className="bg-yellow-600 text-white px-3 py-2 rounded-lg text-sm font-medium hover:bg-yellow-700">Cập nhật</button>
-                  <button type="button" onClick={() => setEditingFinanceCategory(null)} className="bg-gray-200 text-gray-700 px-3 py-2 rounded-lg text-sm font-medium hover:bg-gray-300">Hủy</button>
-                </div>
-              )}
+              <CurrencyInput label="Số tiền *" value={amount} onChange={setAmount} required={true} />
             </div>
-            <div>
-              <label className="block text-sm font-medium text-gray-700 mb-1">Tên Công Trình</label>
-              <SearchableSelect 
-                options={[{id: '', name: '-- Chọn công trình --'}, ...customers]}
-                value={customerId}
-                onChange={setCustomerId}
-                placeholder="-- Chọn công trình --"
-              />
-            </div>
-            <div>
-              <label className="block text-sm font-medium text-gray-700 mb-1">Chọn Đối Tác</label>
-              <div className="flex gap-4 items-center">
-                <div className="flex-1">
-                  <SearchableSelect 
-                    options={[{id: '', name: '-- Không chọn --'}, ...partners]}
-                    value={partnerId}
-                    onChange={setPartnerId}
-                    placeholder="-- Không chọn --"
-                  />
-                </div>
-                {products.some((p: any) => p.id === productId) && partnerId && (
-                  <label className="flex items-center gap-2 text-sm font-medium text-gray-700 cursor-pointer select-none">
-                    <input 
-                      type="checkbox" 
-                      checked={isPaidDirectly}
-                      onChange={(e) => setIsPaidDirectly(e.target.checked)}
-                      className="w-4 h-4 text-blue-600 rounded border-gray-300 focus:ring-blue-500"
-                    />
-                    Đã thanh toán
-                  </label>
+
+            {/* Nếu là Trả nợ Đối tác: Đưa Chọn Đối Tác lên ngay dưới Số tiền kèm hiển thị Công nợ hiện tại */}
+            {expenseMode === 'PARTNER_DEBT' && (
+              <div>
+                <label className="block text-sm font-medium text-gray-700 mb-1">
+                  Chọn Đối Tác cần trả nợ <span className="text-red-500">*</span>
+                </label>
+                <SearchableSelect
+                  options={[{ id: '', name: '-- Chọn đối tác --' }, ...partners]}
+                  value={partnerId}
+                  onChange={setPartnerId}
+                  placeholder="-- Chọn đối tác --"
+                />
+                {partnerId && (
+                  <div className="mt-2 flex items-center justify-between bg-purple-50 border border-purple-200 rounded-xl px-3.5 py-2 text-xs sm:text-sm">
+                    <span className="text-purple-900">
+                      Công nợ hiện tại:{' '}
+                      <strong className={selectedPartnerDebt > 0 ? 'text-red-600' : 'text-emerald-600'}>
+                        {new Intl.NumberFormat('vi-VN').format(selectedPartnerDebt)} đ
+                      </strong>
+                    </span>
+                    {selectedPartnerDebt > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => setAmount(selectedPartnerDebt.toString())}
+                        className="text-xs font-semibold bg-purple-600 text-white px-2.5 py-1 rounded-lg hover:bg-purple-700 transition-colors"
+                      >
+                        Điền toàn bộ nợ
+                      </button>
+                    )}
+                  </div>
                 )}
               </div>
-            </div>
+            )}
+
+            {/* Hạng mục chi (Tự lọc đúng nhóm theo Loại phiếu chi) */}
             <div>
-              <label className="block text-sm font-medium text-gray-700 mb-1">Nội dung</label>
-              <input type="text" value={content} onChange={e => setContent(e.target.value)} className="w-full border border-gray-300 rounded-xl px-4 py-2.5 outline-none focus:border-blue-500" />
+              <label className="block text-sm font-medium text-gray-700 mb-1">
+                {expenseMode === 'PARTNER_MATERIAL' ? 'Danh mục hàng hóa (Đối tác)' : 'Hạng mục chi'}{' '}
+                <span className="text-red-500">*</span>
+              </label>
+              <div className="flex gap-2 relative">
+                <SingleGroupCategorySelect
+                  mode={expenseMode}
+                  products={products}
+                  financeCategories={financeCategories}
+                  value={productId}
+                  onChange={val => {
+                    setProductId(val);
+                    setEditingFinanceCategory(null);
+                  }}
+                  onEdit={cat => {
+                    setEditingFinanceCategory(cat);
+                    setEditingCategoryName(cat.name);
+                  }}
+                  onDelete={async id => {
+                    await apiDeleteFinanceCategory(id);
+                    if (productId === id) setProductId('');
+                  }}
+                />
+                {expenseMode !== 'PARTNER_MATERIAL' && (
+                  <button
+                    type="button"
+                    onClick={() => setShowAddCategory(!showAddCategory)}
+                    title="Thêm hạng mục chi mới"
+                    className="px-3 bg-blue-50 text-blue-600 rounded-xl border border-blue-100 hover:bg-blue-100"
+                  >
+                    <IconPlus className="w-5 h-5" />
+                  </button>
+                )}
+              </div>
+
+              {showAddCategory && expenseMode !== 'PARTNER_MATERIAL' && (
+                <div className="mt-2 flex gap-2">
+                  <input
+                    type="text"
+                    placeholder="Tên hạng mục chi mới..."
+                    value={newCategoryName}
+                    onChange={e => setNewCategoryName(e.target.value)}
+                    className="flex-1 border border-gray-300 rounded-lg px-3 py-2 text-sm outline-none focus:border-blue-500"
+                  />
+                  <button
+                    type="button"
+                    onClick={handleAddCategory}
+                    className="bg-blue-600 text-white px-3.5 py-2 rounded-lg text-sm font-medium hover:bg-blue-700"
+                  >
+                    Lưu
+                  </button>
+                </div>
+              )}
+
+              {editingFinanceCategory && (
+                <div className="mt-2 flex gap-2">
+                  <input
+                    type="text"
+                    placeholder="Đổi tên hạng mục..."
+                    value={editingCategoryName}
+                    onChange={e => setEditingCategoryName(e.target.value)}
+                    className="flex-1 border border-gray-300 rounded-lg px-3 py-2 text-sm outline-none focus:border-yellow-500"
+                  />
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      if (editingCategoryName.trim()) {
+                        await apiUpdateFinanceCategory({
+                          ...editingFinanceCategory,
+                          name: editingCategoryName.trim()
+                        });
+                        setEditingFinanceCategory(null);
+                      }
+                    }}
+                    className="bg-yellow-600 text-white px-3 py-2 rounded-lg text-sm font-medium hover:bg-yellow-700"
+                  >
+                    Cập nhật
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setEditingFinanceCategory(null)}
+                    className="bg-gray-200 text-gray-700 px-3 py-2 rounded-lg text-sm font-medium hover:bg-gray-300"
+                  >
+                    Hủy
+                  </button>
+                </div>
+              )}
             </div>
-            <div>
-              <label className="block text-sm font-medium text-gray-700 mb-1">Người thực hiện</label>
-              <input type="text" value={executor} onChange={e => setExecutor(e.target.value)} className="w-full border border-gray-300 rounded-xl px-4 py-2.5 outline-none focus:border-blue-500" />
+
+            {/* Tên Công Trình: Chỉ hiện khi chọn "Vật tư đối tác" hoặc "Chi trực tiếp Công trình" */}
+            {(expenseMode === 'PARTNER_MATERIAL' || expenseMode === 'PROJECT_DIRECT') && (
+              <div>
+                <label className="block text-sm font-medium text-gray-700 mb-1">
+                  Tên Công Trình <span className="text-red-500">*</span>
+                </label>
+                <SearchableSelect
+                  options={[{ id: '', name: '-- Chọn công trình --' }, ...customers]}
+                  value={customerId}
+                  onChange={setCustomerId}
+                  placeholder="-- Chọn công trình --"
+                />
+              </div>
+            )}
+
+            {/* Chọn Đối Tác cho mục "Vật tư đối tác" (kèm ô tích Đã thanh toán) */}
+            {expenseMode === 'PARTNER_MATERIAL' && (
+              <div>
+                <label className="block text-sm font-medium text-gray-700 mb-1">
+                  Chọn Đối Tác <span className="text-red-500">*</span>
+                </label>
+                <div className="flex flex-col sm:flex-row gap-3 sm:items-center">
+                  <div className="flex-1">
+                    <SearchableSelect
+                      options={[{ id: '', name: '-- Chọn đối tác --' }, ...partners]}
+                      value={partnerId}
+                      onChange={setPartnerId}
+                      placeholder="-- Chọn đối tác --"
+                    />
+                  </div>
+                  {partnerId && (
+                    <label className="flex items-center gap-2 text-sm font-medium text-gray-700 cursor-pointer select-none bg-orange-50 border border-orange-200 px-3.5 py-2.5 rounded-xl shrink-0">
+                      <input
+                        type="checkbox"
+                        checked={isPaidDirectly}
+                        onChange={e => setIsPaidDirectly(e.target.checked)}
+                        className="w-4 h-4 text-orange-600 rounded border-gray-300 focus:ring-orange-500"
+                      />
+                      Đã thanh toán ngay
+                    </label>
+                  )}
+                </div>
+              </div>
+            )}
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+              <div>
+                <label className="block text-sm font-medium text-gray-700 mb-1">Nội dung</label>
+                <input
+                  type="text"
+                  value={content}
+                  onChange={e => setContent(e.target.value)}
+                  placeholder="Ghi chú nội dung chi..."
+                  className="w-full border border-gray-300 rounded-xl px-4 py-2.5 outline-none focus:border-blue-500"
+                />
+              </div>
+              <div>
+                <label className="block text-sm font-medium text-gray-700 mb-1">Người thực hiện</label>
+                <input
+                  type="text"
+                  value={executor}
+                  onChange={e => setExecutor(e.target.value)}
+                  className="w-full border border-gray-300 rounded-xl px-4 py-2.5 outline-none focus:border-blue-500"
+                />
+              </div>
             </div>
           </form>
         </div>
+
         <div className="p-4 border-t border-gray-100 shrink-0 bg-white">
-          <button type="submit" form="chi-form" className="w-full bg-orange-600 text-white font-bold py-3 rounded-xl hover:bg-orange-700 transition-colors">
-            {initialData ? 'Cập Nhật Chi' : 'Lưu Chi'}
+          <button
+            type="submit"
+            form="chi-form"
+            className="w-full bg-orange-600 text-white font-bold py-3 rounded-xl hover:bg-orange-700 transition-colors shadow-sm"
+          >
+            {initialData ? 'Cập Nhật Phiếu Chi' : 'Lưu Phiếu Chi'}
           </button>
         </div>
-      </div>
       </div>
     </div>
   );
