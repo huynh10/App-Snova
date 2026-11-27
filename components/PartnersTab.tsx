@@ -779,7 +779,7 @@ function AddTransactionModal({ onClose, currentUser, partners, products, onAddPa
   const [quantity, setQuantity] = useState(initialData?.quantity?.toString() || '');
   const [purchaseAmount, setPurchaseAmount] = useState(initialData?.purchaseAmount?.toString() || '');
   const [paidAmount, setPaidAmount] = useState(initialData?.paidAmount?.toString() || '');
-  const [note, setNote] = useState(initialData?.note || '');
+  const [note, setNote] = useState(initialData?.note || initialData?.content || '');
 
   const selectedProduct = products.find((p: Product) => p.id === productId);
 
@@ -796,7 +796,7 @@ function AddTransactionModal({ onClose, currentUser, partners, products, onAddPa
       partnerId,
       productId,
       customerId: initialData?.customerId || '',
-      content: initialData?.content || '',
+      content: note,
       executor: initialData?.executor || '',
       date,
       quantity: Number(quantity) || 0,

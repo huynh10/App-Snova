@@ -22,7 +22,7 @@ import {
   apiUpdateCustomer,
   subscribeToRowTags
 } from '../services/storageService';
-import { IconPlus, IconX, IconEdit, IconTrash, IconDownload } from './Icons';
+import { IconPlus, IconX, IconEdit, IconTrash, IconDownload, IconInfo } from './Icons';
 import * as XLSX from 'xlsx';
 import { BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip, Legend, ResponsiveContainer } from 'recharts';
 import RowTagSelector from './RowTagSelector';
@@ -84,12 +84,31 @@ export default function FinanceTab({ currentUser }: FinanceTabProps) {
   const [chiStartDate, setChiStartDate] = useState('');
   const [chiEndDate, setChiEndDate] = useState('');
   const [chiTypeFilter, setChiTypeFilter] = useState<
-    'REAL_EXPENSE' | 'PARTNER_MATERIAL' | 'PROJECT_DIRECT' | 'COMPANY_GENERAL' | 'PARTNER_DEBT' | 'WAREHOUSE' | 'ALL'
+    | 'REAL_EXPENSE'
+    | 'PARTNER_MATERIAL'
+    | 'WORKSHOP_MATERIAL'
+    | 'PROJECT_DIRECT'
+    | 'COMPANY_GENERAL'
+    | 'PARTNER_DEBT'
+    | 'WAREHOUSE'
+    | 'ALL'
   >('REAL_EXPENSE');
+  const emptyChiColFilters = {
+    date: '',
+    type: '',
+    project: '',
+    category: '',
+    partner: '',
+    content: '',
+    executor: '',
+    amount: ''
+  };
+  const [chiColFilters, setChiColFilters] = useState(emptyChiColFilters);
 
   // Selected project for detailed report
   const [selectedProjectReport, setSelectedProjectReport] = useState<any>(null);
   const [showFinancialColumns, setShowFinancialColumns] = useState(true);
+  const [activeMetricInfo, setActiveMetricInfo] = useState<'DOANH_THU' | 'GIA_TRI_HD' | 'LOI_NHUAN' | 'TON_KHO' | null>(null);
 
   const [isMobile, setIsMobile] = useState(window.innerWidth < 768);
 
@@ -221,12 +240,13 @@ export default function FinanceTab({ currentUser }: FinanceTabProps) {
 
   // Phân loại chuẩn từng giao dịch trong partner_transactions để không bao giờ bị tính trùng
   type ChiClassification =
-    | 'PARTNER_MATERIAL' // Vật tư đối tác cho công trình (Chi phí thực)
+    | 'PARTNER_MATERIAL'  // Vật tư đối tác gắn riêng cho công trình (Chi phí thực)
+    | 'WORKSHOP_MATERIAL' // Vật tư đối tác mua chung cho Xưởng / nhiều CT (Chi phí thực)
     | 'PROJECT_WAREHOUSE' // Xuất kho ra công trình (Chi phí thực)
-    | 'PROJECT_DIRECT'   // Chi trực tiếp công trình (Chi phí thực)
-    | 'COMPANY_GENERAL'  // Chi chung công ty ngoài CT (Chi phí thực)
-    | 'PARTNER_DEBT'     // Trả nợ đối tác (Giảm công nợ, KHÔNG cộng trùng chi phí)
-    | 'INVENTORY_IMPORT' // Nhập kho (Tài sản kho, KHÔNG cộng trùng chi phí)
+    | 'PROJECT_DIRECT'    // Chi trực tiếp công trình (Chi phí thực)
+    | 'COMPANY_GENERAL'   // Chi chung công ty: điện nước, văn phòng... không qua NCC vật tư (Chi phí thực)
+    | 'PARTNER_DEBT'      // Trả nợ đối tác (Giảm công nợ, KHÔNG cộng trùng chi phí)
+    | 'INVENTORY_IMPORT'  // Nhập kho (Tài sản kho, KHÔNG cộng trùng chi phí)
     | 'IGNORE';
 
   const classifyChiTx = (t: PartnerTransaction): {
@@ -286,10 +306,20 @@ export default function FinanceTab({ currentUser }: FinanceTabProps) {
       }
     }
     if (!t.customerId && (t.purchaseAmount || 0) > 0) {
+      const isWorkshopPartnerMat = products.some(p => p.id === t.productId) || Boolean(t.partnerId);
+      if (isWorkshopPartnerMat) {
+        return {
+          kind: 'WORKSHOP_MATERIAL',
+          label: 'Vật tư Xưởng chung',
+          badgeClass: 'bg-rose-100 text-rose-800',
+          isRealExpense: true,
+          amount: t.purchaseAmount || 0
+        };
+      }
       return {
         kind: 'COMPANY_GENERAL',
         label: 'Chi chung Công ty',
-        badgeClass: 'bg-slate-100 text-slate-800',
+        badgeClass: 'bg-emerald-100 text-emerald-800',
         isRealExpense: true,
         amount: t.purchaseAmount || 0
       };
@@ -303,6 +333,33 @@ export default function FinanceTab({ currentUser }: FinanceTabProps) {
     };
   };
 
+  const normalizeColText = (str: string | undefined | null) => {
+    if (!str) return '';
+    return str
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .replace(/đ/g, 'd')
+      .replace(/Đ/g, 'D')
+      .toLowerCase();
+  };
+
+  const matchColText = (cellValue: string | undefined | null, query: string) => {
+    const q = query.trim();
+    if (!q) return true;
+    const val = cellValue || '';
+    return val.toLowerCase().includes(q.toLowerCase()) || normalizeColText(val).includes(normalizeColText(q));
+  };
+
+  const getChiCategoryName = (t: PartnerTransaction) => {
+    if (t.productId === 'INVENTORY_EXPORT') return 'Xuất kho';
+    if (t.productId === 'INVENTORY_IMPORT') return 'Nhập kho';
+    return (
+      products.find(p => p.id === t.productId)?.name ||
+      financeCategories.find(c => c.id === t.productId)?.name ||
+      '-'
+    );
+  };
+
   const getFilteredChiRecords = () => {
     let base = partnerTransactions
       .map(t => ({ tx: t, meta: classifyChiTx(t) }))
@@ -311,24 +368,67 @@ export default function FinanceTab({ currentUser }: FinanceTabProps) {
     if (chiStartDate) base = base.filter(item => item.tx.date >= chiStartDate);
     if (chiEndDate) base = base.filter(item => item.tx.date <= chiEndDate);
 
-    const byType = base.filter(({ meta }) => {
+    const byType = base.filter(({ tx: t, meta }) => {
       switch (chiTypeFilter) {
         case 'REAL_EXPENSE':
-          return meta.isRealExpense;
+          if (!meta.isRealExpense) return false;
+          break;
         case 'PARTNER_MATERIAL':
-          return meta.kind === 'PARTNER_MATERIAL';
+          if (meta.kind !== 'PARTNER_MATERIAL') return false;
+          break;
+        case 'WORKSHOP_MATERIAL':
+          if (meta.kind !== 'WORKSHOP_MATERIAL') return false;
+          break;
         case 'PROJECT_DIRECT':
-          return meta.kind === 'PROJECT_DIRECT' || meta.kind === 'PROJECT_WAREHOUSE';
+          if (meta.kind !== 'PROJECT_DIRECT' && meta.kind !== 'PROJECT_WAREHOUSE') return false;
+          break;
         case 'COMPANY_GENERAL':
-          return meta.kind === 'COMPANY_GENERAL';
+          if (meta.kind !== 'COMPANY_GENERAL') return false;
+          break;
         case 'PARTNER_DEBT':
-          return meta.kind === 'PARTNER_DEBT';
+          if (meta.kind !== 'PARTNER_DEBT') return false;
+          break;
         case 'WAREHOUSE':
-          return meta.kind === 'INVENTORY_IMPORT' || meta.kind === 'PROJECT_WAREHOUSE';
+          if (meta.kind !== 'INVENTORY_IMPORT' && meta.kind !== 'PROJECT_WAREHOUSE') return false;
+          break;
         case 'ALL':
         default:
-          return true;
+          break;
       }
+
+      // Áp dụng bộ lọc tìm kiếm theo từng cột
+      const dateStr = `${new Date(t.date).toLocaleDateString('vi-VN')} ${t.date}`;
+      if (!matchColText(dateStr, chiColFilters.date)) return false;
+      if (!matchColText(meta.label, chiColFilters.type)) return false;
+
+      const projectStr =
+        customers.find(c => c.id === t.customerId)?.name ||
+        (meta.kind === 'WORKSHOP_MATERIAL' ? 'Xưởng dùng chung' : '-');
+      if (!matchColText(projectStr, chiColFilters.project)) return false;
+
+      const catStr = getChiCategoryName(t);
+      if (!matchColText(catStr, chiColFilters.category)) return false;
+
+      const partnerStr = partners.find(p => p.id === t.partnerId)?.name || '-';
+      if (!matchColText(partnerStr, chiColFilters.partner)) return false;
+
+      const contentStr = t.content || t.note || '-';
+      if (!matchColText(contentStr, chiColFilters.content)) return false;
+
+      const executorStr = t.executor || '-';
+      if (!matchColText(executorStr, chiColFilters.executor)) return false;
+
+      const qAmt = chiColFilters.amount.trim();
+      if (qAmt) {
+        const cleanQAmt = qAmt.replace(/\./g, '').replace(/,/g, '');
+        const rawAmt = String(meta.amount);
+        const fmtAmt = formatCurrency(meta.amount);
+        if (!rawAmt.includes(cleanQAmt) && !fmtAmt.includes(qAmt)) {
+          return false;
+        }
+      }
+
+      return true;
     });
 
     byType.sort((a, b) => new Date(b.tx.date).getTime() - new Date(a.tx.date).getTime());
@@ -351,7 +451,7 @@ export default function FinanceTab({ currentUser }: FinanceTabProps) {
         'STT': index + 1,
         'Ngày': new Date(t.date).toLocaleDateString('vi-VN'),
         'Phân loại': meta.label,
-        'Công trình': customer?.name || '-',
+        'Công trình': customer?.name || (meta.kind === 'WORKSHOP_MATERIAL' ? 'Xưởng dùng chung' : '-'),
         'Nhà cung cấp': partner?.name || '-',
         'Hạng mục chi': category?.name || '-',
         'Nội dung': t.content || t.note || '-',
@@ -368,55 +468,55 @@ export default function FinanceTab({ currentUser }: FinanceTabProps) {
 
   const renderReport = () => {
     return (
-      <div className="space-y-6">
-        <div className="flex flex-wrap gap-4 items-center justify-between bg-white p-4 rounded-xl shadow-sm border border-gray-100">
-          <div className="flex flex-wrap items-center gap-4">
-            <div className="flex items-center gap-2">
-              <input 
-                type="text" 
-                placeholder="Tìm tên công trình..."
-                value={summarySearchTerm}
-                onChange={e => setSummarySearchTerm(e.target.value)}
-                className="border border-gray-200 rounded-lg px-3 py-1.5 text-sm outline-none focus:border-blue-500 w-48"
-              />
-            </div>
-            <div className="flex items-center gap-2">
-              <label className="text-sm text-gray-600">Từ ngày:</label>
-              <input 
-                type="date" 
-                value={summaryStartDate}
-                onChange={e => setSummaryStartDate(e.target.value)}
-                className="border border-gray-200 rounded-lg px-3 py-1.5 text-sm outline-none focus:border-blue-500"
-              />
-            </div>
-            <div className="flex items-center gap-2">
-              <label className="text-sm text-gray-600">Đến ngày:</label>
-              <input 
-                type="date" 
-                value={summaryEndDate}
-                onChange={e => setSummaryEndDate(e.target.value)}
-                className="border border-gray-200 rounded-lg px-3 py-1.5 text-sm outline-none focus:border-blue-500"
-              />
+      <div className="space-y-4">
+        <div className="flex flex-col lg:flex-row gap-3 lg:items-center justify-between bg-white p-3 sm:p-4 rounded-xl shadow-sm border border-gray-100">
+          <div className="flex flex-col sm:flex-row flex-wrap sm:items-center gap-2.5 sm:gap-4">
+            <input 
+              type="text" 
+              placeholder="Tìm tên công trình..."
+              value={summarySearchTerm}
+              onChange={e => setSummarySearchTerm(e.target.value)}
+              className="border border-gray-200 rounded-lg px-3 py-2 sm:py-1.5 text-sm outline-none focus:border-blue-500 w-full sm:w-56"
+            />
+            <div className="grid grid-cols-2 sm:flex sm:items-center gap-2 sm:gap-3">
+              <div className="flex flex-col sm:flex-row sm:items-center gap-1 sm:gap-2">
+                <label className="text-xs sm:text-sm text-gray-600 whitespace-nowrap">Từ ngày:</label>
+                <input 
+                  type="date" 
+                  value={summaryStartDate}
+                  onChange={e => setSummaryStartDate(e.target.value)}
+                  className="border border-gray-200 rounded-lg px-2.5 py-1.5 text-xs sm:text-sm outline-none focus:border-blue-500 w-full"
+                />
+              </div>
+              <div className="flex flex-col sm:flex-row sm:items-center gap-1 sm:gap-2">
+                <label className="text-xs sm:text-sm text-gray-600 whitespace-nowrap">Đến ngày:</label>
+                <input 
+                  type="date" 
+                  value={summaryEndDate}
+                  onChange={e => setSummaryEndDate(e.target.value)}
+                  className="border border-gray-200 rounded-lg px-2.5 py-1.5 text-xs sm:text-sm outline-none focus:border-blue-500 w-full"
+                />
+              </div>
             </div>
             {(summaryStartDate || summaryEndDate || summarySearchTerm) && (
               <button 
                 onClick={() => { setSummaryStartDate(''); setSummaryEndDate(''); setSummarySearchTerm(''); }}
-                className="text-sm text-blue-600 hover:text-blue-700 font-medium"
+                className="text-sm text-blue-600 hover:text-blue-700 font-medium self-start sm:self-auto"
               >
                 Xóa lọc
               </button>
             )}
           </div>
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-2 w-full lg:w-auto">
             <button 
               onClick={() => setShowFinancialColumns(!showFinancialColumns)}
-              className="flex items-center gap-2 bg-gray-100 text-gray-700 px-4 py-2 rounded-lg hover:bg-gray-200 transition-colors text-sm font-medium"
+              className="flex-1 lg:flex-initial flex items-center justify-center gap-2 bg-gray-100 text-gray-700 px-3.5 py-2 rounded-lg hover:bg-gray-200 transition-colors text-xs sm:text-sm font-medium whitespace-nowrap"
             >
               {showFinancialColumns ? 'Ẩn cột tài chính' : 'Hiện cột tài chính'}
             </button>
             <button 
               onClick={exportReportToExcel}
-              className="flex items-center gap-2 bg-green-600 text-white px-4 py-2 rounded-lg hover:bg-green-700 transition-colors text-sm font-medium"
+              className="flex-1 lg:flex-initial flex items-center justify-center gap-2 bg-green-600 text-white px-3.5 py-2 rounded-lg hover:bg-green-700 transition-colors text-xs sm:text-sm font-medium whitespace-nowrap"
             >
               <IconDownload className="w-4 h-4" /> Xuất Excel
             </button>
@@ -424,19 +524,19 @@ export default function FinanceTab({ currentUser }: FinanceTabProps) {
         </div>
 
         <div className="bg-white rounded-xl shadow-sm border border-gray-100 overflow-hidden">
-          <div className="overflow-x-auto overflow-y-auto max-h-[70vh]">
-            <table className="w-full text-[11px] md:text-sm text-left relative">
+          <div className="overflow-x-auto overflow-y-auto max-h-[62vh] lg:max-h-[68vh] 2xl:max-h-[74vh] overscroll-contain">
+            <table className="w-full min-w-[640px] text-xs sm:text-sm text-left relative">
               <thead className="bg-gray-50 text-gray-600 font-medium border-b border-gray-100 sticky top-0 z-20">
                 <tr>
-                  <th className="px-2 md:px-4 py-3 sticky left-0 bg-gray-50 z-30">STT</th>
-                  <th className="px-2 md:px-4 py-3 sticky left-8 md:left-12 bg-gray-50 z-30">Ngày BĐ</th>
-                  <th className="px-2 md:px-4 py-3">Tên công trình</th>
+                  <th className="px-2.5 md:px-4 py-3 sticky left-0 md:static bg-gray-50 z-30 w-12">STT</th>
+                  <th className="px-2.5 md:px-4 py-3 whitespace-nowrap">Ngày BĐ</th>
+                  <th className="px-2.5 md:px-4 py-3">Tên công trình</th>
                   {showFinancialColumns && (
                     <>
-                      <th className="px-2 md:px-4 py-3 text-right">Giá trị HĐ (TT)</th>
-                      <th className="px-2 md:px-4 py-3 text-right">Tổng thu CT</th>
-                      <th className="px-2 md:px-4 py-3 text-right">Tổng Chi CT</th>
-                      <th className="px-2 md:px-4 py-3 text-right">Lợi Nhuận</th>
+                      <th className="px-2.5 md:px-4 py-3 text-right whitespace-nowrap">Giá trị HĐ (TT)</th>
+                      <th className="px-2.5 md:px-4 py-3 text-right whitespace-nowrap">Tổng thu CT</th>
+                      <th className="px-2.5 md:px-4 py-3 text-right whitespace-nowrap">Tổng Chi CT</th>
+                      <th className="px-2.5 md:px-4 py-3 text-right whitespace-nowrap">Lợi Nhuận</th>
                     </>
                   )}
                 </tr>
@@ -444,13 +544,13 @@ export default function FinanceTab({ currentUser }: FinanceTabProps) {
               <tbody className="divide-y divide-gray-100">
                 {reportData.length > 0 && (
                   <tr className="bg-blue-50/80 font-bold border-b-2 border-blue-200">
-                    <td colSpan={3} className="px-2 md:px-4 py-3 text-right text-gray-900 sticky left-0 z-10 bg-blue-50/80">Tổng cộng:</td>
+                    <td colSpan={3} className="px-2.5 md:px-4 py-3 text-right text-gray-900 bg-blue-50/80">Tổng cộng:</td>
                     {showFinancialColumns && (
                       <>
-                        <td className="px-2 md:px-4 py-3 text-right text-gray-900">{formatCurrency(reportData.reduce((sum, r) => sum + r.giaTriHD, 0))}</td>
-                        <td className="px-2 md:px-4 py-3 text-right text-green-600">{formatCurrency(reportData.reduce((sum, r) => sum + r.tongThu, 0))}</td>
-                        <td className="px-2 md:px-4 py-3 text-right text-orange-600">{formatCurrency(reportData.reduce((sum, r) => sum + r.tongChi, 0))}</td>
-                        <td className="px-2 md:px-4 py-3 text-right text-blue-600">{formatCurrency(reportData.reduce((sum, r) => sum + r.loiNhuan, 0))}</td>
+                        <td className="px-2.5 md:px-4 py-3 text-right text-gray-900 whitespace-nowrap">{formatCurrency(reportData.reduce((sum, r) => sum + r.giaTriHD, 0))}</td>
+                        <td className="px-2.5 md:px-4 py-3 text-right text-green-600 whitespace-nowrap">{formatCurrency(reportData.reduce((sum, r) => sum + r.tongThu, 0))}</td>
+                        <td className="px-2.5 md:px-4 py-3 text-right text-orange-600 whitespace-nowrap">{formatCurrency(reportData.reduce((sum, r) => sum + r.tongChi, 0))}</td>
+                        <td className="px-2.5 md:px-4 py-3 text-right text-blue-600 whitespace-nowrap">{formatCurrency(reportData.reduce((sum, r) => sum + r.loiNhuan, 0))}</td>
                       </>
                     )}
                   </tr>
@@ -462,19 +562,19 @@ export default function FinanceTab({ currentUser }: FinanceTabProps) {
                   return (
                   <tr 
                     key={r.id} 
-                    className="hover:bg-gray-50 transition-colors cursor-pointer"
+                    className="hover:bg-gray-50 active:bg-blue-50/60 transition-colors cursor-pointer"
                     style={{ backgroundColor: rowColor ? `${rowColor}15` : undefined }}
                     onClick={() => setSelectedProjectReport(r)}
                   >
-                    <td className="px-2 md:px-4 py-3 text-gray-500 sticky left-0 z-10" style={{ backgroundColor: rowColor ? `${rowColor}15` : 'white' }}>{index + 1}</td>
-                    <td className="px-2 md:px-4 py-3 text-gray-600 sticky left-8 md:left-12 z-10" style={{ backgroundColor: rowColor ? `${rowColor}15` : 'white' }}>{r.startDate ? new Date(r.startDate).toLocaleDateString('vi-VN') : ''}</td>
-                    <td className="px-2 md:px-4 py-3 font-medium text-blue-600 hover:underline">{r.name}</td>
+                    <td className="px-2.5 md:px-4 py-3 text-gray-500 sticky left-0 md:static z-10" style={{ backgroundColor: rowColor ? `${rowColor}15` : 'white' }}>{index + 1}</td>
+                    <td className="px-2.5 md:px-4 py-3 text-gray-600 whitespace-nowrap">{r.startDate ? new Date(r.startDate).toLocaleDateString('vi-VN') : ''}</td>
+                    <td className="px-2.5 md:px-4 py-3 font-medium text-blue-600 hover:underline">{r.name}</td>
                     {showFinancialColumns && (
                       <>
-                        <td className="px-2 md:px-4 py-3 text-right text-gray-600">{formatCurrency(r.giaTriHD)}</td>
-                        <td className="px-2 md:px-4 py-3 text-right text-green-600">{formatCurrency(r.tongThu)}</td>
-                        <td className="px-2 md:px-4 py-3 text-right text-orange-600">{formatCurrency(r.tongChi)}</td>
-                        <td className="px-2 md:px-4 py-3 text-right font-bold text-blue-600">{formatCurrency(r.loiNhuan)}</td>
+                        <td className="px-2.5 md:px-4 py-3 text-right text-gray-600 whitespace-nowrap">{formatCurrency(r.giaTriHD)}</td>
+                        <td className="px-2.5 md:px-4 py-3 text-right text-green-600 whitespace-nowrap">{formatCurrency(r.tongThu)}</td>
+                        <td className="px-2.5 md:px-4 py-3 text-right text-orange-600 whitespace-nowrap">{formatCurrency(r.tongChi)}</td>
+                        <td className="px-2.5 md:px-4 py-3 text-right font-bold text-blue-600 whitespace-nowrap">{formatCurrency(r.loiNhuan)}</td>
                       </>
                     )}
                   </tr>
@@ -532,76 +632,76 @@ export default function FinanceTab({ currentUser }: FinanceTabProps) {
     thuList = thuList.sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime());
 
     return (
-      <div className="space-y-4">
-        <div className="flex flex-wrap gap-4 items-center justify-between bg-white p-4 rounded-xl shadow-sm border border-gray-100">
-          <div className="flex flex-wrap items-center gap-4">
-            <div className="flex items-center gap-2">
-              <label className="text-sm text-gray-600">Từ ngày:</label>
+      <div className="space-y-3.5">
+        <div className="flex flex-col sm:flex-row flex-wrap gap-3 sm:items-center justify-between bg-white p-3 sm:p-4 rounded-xl shadow-sm border border-gray-100">
+          <div className="grid grid-cols-2 sm:flex sm:flex-wrap sm:items-center gap-2 sm:gap-4">
+            <div className="flex flex-col sm:flex-row sm:items-center gap-1 sm:gap-2">
+              <label className="text-xs sm:text-sm text-gray-600 whitespace-nowrap">Từ ngày:</label>
               <input 
                 type="date" 
                 value={thuStartDate}
                 onChange={e => setThuStartDate(e.target.value)}
-                className="border border-gray-200 rounded-lg px-3 py-1.5 text-sm outline-none focus:border-blue-500"
+                className="border border-gray-200 rounded-lg px-2.5 py-1.5 text-xs sm:text-sm outline-none focus:border-blue-500 w-full"
               />
             </div>
-            <div className="flex items-center gap-2">
-              <label className="text-sm text-gray-600">Đến ngày:</label>
+            <div className="flex flex-col sm:flex-row sm:items-center gap-1 sm:gap-2">
+              <label className="text-xs sm:text-sm text-gray-600 whitespace-nowrap">Đến ngày:</label>
               <input 
                 type="date" 
                 value={thuEndDate}
                 onChange={e => setThuEndDate(e.target.value)}
-                className="border border-gray-200 rounded-lg px-3 py-1.5 text-sm outline-none focus:border-blue-500"
+                className="border border-gray-200 rounded-lg px-2.5 py-1.5 text-xs sm:text-sm outline-none focus:border-blue-500 w-full"
               />
             </div>
             {(thuStartDate || thuEndDate) && (
               <button 
                 onClick={() => { setThuStartDate(''); setThuEndDate(''); }}
-                className="text-sm text-blue-600 hover:text-blue-700 font-medium"
+                className="text-sm text-blue-600 hover:text-blue-700 font-medium col-span-2 sm:col-span-1 text-left"
               >
                 Xóa lọc
               </button>
             )}
           </div>
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-2 w-full sm:w-auto">
             <button 
               onClick={exportThuToExcel}
-              className="flex items-center gap-2 bg-blue-600 text-white px-4 py-2 rounded-lg hover:bg-blue-700 transition-colors text-sm font-medium"
+              className="flex-1 sm:flex-initial flex items-center justify-center gap-2 bg-blue-600 text-white px-4 py-2 rounded-lg hover:bg-blue-700 transition-colors text-xs sm:text-sm font-medium"
             >
               <IconDownload className="w-4 h-4" /> Xuất Excel
             </button>
             <button 
               onClick={() => setShowAddThuModal(true)}
-              className="flex items-center gap-2 bg-green-600 text-white px-4 py-2 rounded-lg hover:bg-green-700 transition-colors text-sm font-medium"
+              className="flex-1 sm:flex-initial flex items-center justify-center gap-2 bg-green-600 text-white px-4 py-2 rounded-lg hover:bg-green-700 transition-colors text-xs sm:text-sm font-medium"
             >
               <IconPlus className="w-4 h-4" /> Thêm Thu
             </button>
           </div>
         </div>
         <div className="bg-white rounded-xl shadow-sm border border-gray-100 overflow-hidden">
-          <div className="p-4 bg-green-50 border-b border-green-100 flex justify-between items-center">
-            <span className="font-bold text-green-800 text-lg">Tổng Thu:</span>
-            <span className="font-bold text-green-600 text-xl">{formatCurrency(thuList.reduce((sum, t) => sum + t.paidAmount, 0))}</span>
+          <div className="px-4 py-3 bg-green-50 border-b border-green-100 flex justify-between items-center">
+            <span className="font-bold text-green-800 text-sm sm:text-base">Tổng Thu:</span>
+            <span className="font-bold text-green-600 text-lg sm:text-xl">{formatCurrency(thuList.reduce((sum, t) => sum + t.paidAmount, 0))}</span>
           </div>
-          <div className="overflow-x-auto overflow-y-auto max-h-[70vh]">
-            <table className="w-full text-[11px] md:text-sm text-left relative">
+          <div className="overflow-x-auto overflow-y-auto max-h-[62vh] lg:max-h-[68vh] 2xl:max-h-[74vh] overscroll-contain">
+            <table className="w-full min-w-[700px] text-xs sm:text-sm text-left relative">
               <thead className="bg-gray-50 text-gray-600 font-medium border-b border-gray-100 sticky top-0 z-20">
                 <tr>
-                  <th className="px-2 md:px-4 py-3 sticky left-0 bg-gray-50 z-30">Ngày</th>
-                  <th className="px-2 md:px-4 py-3 sticky left-16 md:left-24 bg-gray-50 z-30">Tên công trình</th>
-                  <th className="px-2 md:px-4 py-3">Hạng mục thu</th>
-                  <th className="px-2 md:px-4 py-3">Người thực hiện</th>
-                  <th className="px-2 md:px-4 py-3 text-right">Số tiền</th>
-                  <th className="px-2 md:px-4 py-3">Nội dung</th>
-                  <th className="px-2 md:px-4 py-3 text-center">Thao tác</th>
+                  <th className="px-2.5 md:px-4 py-3 sticky left-0 md:static bg-gray-50 z-30 whitespace-nowrap">Ngày</th>
+                  <th className="px-2.5 md:px-4 py-3">Tên công trình</th>
+                  <th className="px-2.5 md:px-4 py-3">Hạng mục thu</th>
+                  <th className="px-2.5 md:px-4 py-3">Người thực hiện</th>
+                  <th className="px-2.5 md:px-4 py-3 text-right whitespace-nowrap">Số tiền</th>
+                  <th className="px-2.5 md:px-4 py-3">Nội dung</th>
+                  <th className="px-2.5 md:px-4 py-3 text-center whitespace-nowrap">Thao tác</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-gray-100">
                 {thuList.length > 0 && (
                   <tr className="bg-green-50/80 font-bold border-b-2 border-green-200">
-                    <td colSpan={4} className="px-2 md:px-4 py-3 text-right text-gray-900 sticky left-0 z-10 bg-green-50/80">Tổng cộng:</td>
-                    <td className="px-2 md:px-4 py-3 text-right text-green-600">{formatCurrency(thuList.reduce((sum, t) => sum + t.paidAmount, 0))}</td>
-                    <td className="px-2 md:px-4 py-3"></td>
-                    <td className="px-2 md:px-4 py-3"></td>
+                    <td colSpan={4} className="px-2.5 md:px-4 py-3 text-right text-gray-900 bg-green-50/80">Tổng cộng:</td>
+                    <td className="px-2.5 md:px-4 py-3 text-right text-green-600 whitespace-nowrap">{formatCurrency(thuList.reduce((sum, t) => sum + t.paidAmount, 0))}</td>
+                    <td className="px-2.5 md:px-4 py-3"></td>
+                    <td className="px-2.5 md:px-4 py-3"></td>
                   </tr>
                 )}
                 {thuList.map(t => {
@@ -609,16 +709,16 @@ export default function FinanceTab({ currentUser }: FinanceTabProps) {
                   const category = paymentCategories.find(c => c.id === t.paymentCategoryId) || financeCategories.find(c => c.id === t.paymentCategoryId);
                   return (
                     <tr key={t.id} className="hover:bg-gray-50">
-                      <td className="px-2 md:px-4 py-3 text-gray-900 sticky left-0 bg-white z-10">{new Date(t.date).toLocaleDateString('vi-VN')}</td>
-                      <td className="px-2 md:px-4 py-3 font-medium text-gray-900 sticky left-16 md:left-24 bg-white z-10">{customer?.name || 'N/A'}</td>
-                      <td className="px-2 md:px-4 py-3 text-gray-600">{category?.name || 'N/A'}</td>
-                      <td className="px-2 md:px-4 py-3 text-gray-600">{t.executor || 'N/A'}</td>
-                      <td className="px-2 md:px-4 py-3 text-right text-green-600 font-medium">{formatCurrency(t.paidAmount)}</td>
-                      <td className="px-2 md:px-4 py-3 text-gray-600">{t.note}</td>
-                      <td className="px-2 md:px-4 py-3 text-center">
-                        <div className="flex items-center justify-center gap-2">
-                          <button onClick={() => setEditingThu(t)} className="text-blue-600 hover:text-blue-800 p-1"><IconEdit className="w-4 h-4" /></button>
-                          <button onClick={() => { if(window.confirm('Xóa bản ghi này?')) apiDeleteCustomerTransaction(t.id); }} className="text-red-600 hover:text-red-800 p-1"><IconTrash className="w-4 h-4" /></button>
+                      <td className="px-2.5 md:px-4 py-3 text-gray-900 sticky left-0 md:static bg-white z-10 whitespace-nowrap">{new Date(t.date).toLocaleDateString('vi-VN')}</td>
+                      <td className="px-2.5 md:px-4 py-3 font-medium text-gray-900">{customer?.name || 'N/A'}</td>
+                      <td className="px-2.5 md:px-4 py-3 text-gray-600">{category?.name || 'N/A'}</td>
+                      <td className="px-2.5 md:px-4 py-3 text-gray-600">{t.executor || 'N/A'}</td>
+                      <td className="px-2.5 md:px-4 py-3 text-right text-green-600 font-medium whitespace-nowrap">{formatCurrency(t.paidAmount)}</td>
+                      <td className="px-2.5 md:px-4 py-3 text-gray-600">{t.note}</td>
+                      <td className="px-2.5 md:px-4 py-3 text-center">
+                        <div className="flex items-center justify-center gap-1.5">
+                          <button onClick={() => setEditingThu(t)} className="text-blue-600 hover:bg-blue-50 p-1.5 rounded-lg"><IconEdit className="w-4 h-4" /></button>
+                          <button onClick={() => { if(window.confirm('Xóa bản ghi này?')) apiDeleteCustomerTransaction(t.id); }} className="text-red-600 hover:bg-red-50 p-1.5 rounded-lg"><IconTrash className="w-4 h-4" /></button>
                         </div>
                       </td>
                     </tr>
@@ -638,6 +738,7 @@ export default function FinanceTab({ currentUser }: FinanceTabProps) {
 
     const countReal = base.filter(i => i.meta.isRealExpense).length;
     const countPartnerMat = base.filter(i => i.meta.kind === 'PARTNER_MATERIAL').length;
+    const countWorkshopMat = base.filter(i => i.meta.kind === 'WORKSHOP_MATERIAL').length;
     const countProjectDirect = base.filter(i => i.meta.kind === 'PROJECT_DIRECT' || i.meta.kind === 'PROJECT_WAREHOUSE').length;
     const countCompanyGen = base.filter(i => i.meta.kind === 'COMPANY_GENERAL').length;
     const countPartnerDebt = base.filter(i => i.meta.kind === 'PARTNER_DEBT').length;
@@ -645,7 +746,8 @@ export default function FinanceTab({ currentUser }: FinanceTabProps) {
 
     const filterTabs: { id: typeof chiTypeFilter; label: string; count: number }[] = [
       { id: 'REAL_EXPENSE', label: 'Chi phí thực tế', count: countReal },
-      { id: 'PARTNER_MATERIAL', label: 'Vật tư đối tác', count: countPartnerMat },
+      { id: 'PARTNER_MATERIAL', label: 'Vật tư đối tác (CT)', count: countPartnerMat },
+      { id: 'WORKSHOP_MATERIAL', label: 'Vật tư Xưởng chung', count: countWorkshopMat },
       { id: 'PROJECT_DIRECT', label: 'Chi trực tiếp CT', count: countProjectDirect },
       { id: 'COMPANY_GENERAL', label: 'Chi chung Công ty', count: countCompanyGen },
       { id: 'PARTNER_DEBT', label: 'Trả nợ Đối tác', count: countPartnerDebt },
@@ -662,56 +764,66 @@ export default function FinanceTab({ currentUser }: FinanceTabProps) {
         ? 'Tổng Giá Trị Giao Dịch Kho:'
         : 'Tổng Số Tiền Đang Lọc:';
 
+    const hasColFilter = Object.values(chiColFilters).some(v => v.trim() !== '');
+    const updateColFilter = (field: keyof typeof emptyChiColFilters, val: string) => {
+      setChiColFilters(prev => ({ ...prev, [field]: val }));
+    };
+
     return (
-      <div className="space-y-4">
-        <div className="bg-white p-4 rounded-xl shadow-sm border border-gray-100 space-y-3">
-          <div className="flex flex-wrap gap-4 items-center justify-between">
-            <div className="flex flex-wrap items-center gap-4">
-              <div className="flex items-center gap-2">
-                <label className="text-sm text-gray-600">Từ ngày:</label>
+      <div className="space-y-3.5">
+        <div className="bg-white p-3 sm:p-4 rounded-xl shadow-sm border border-gray-100 space-y-3">
+          <div className="flex flex-col sm:flex-row flex-wrap gap-3 sm:items-center justify-between">
+            <div className="grid grid-cols-2 sm:flex sm:flex-wrap sm:items-center gap-2 sm:gap-4">
+              <div className="flex flex-col sm:flex-row sm:items-center gap-1 sm:gap-2">
+                <label className="text-xs sm:text-sm text-gray-600 whitespace-nowrap">Từ ngày:</label>
                 <input 
                   type="date" 
                   value={chiStartDate}
                   onChange={e => setChiStartDate(e.target.value)}
-                  className="border border-gray-200 rounded-lg px-3 py-1.5 text-sm outline-none focus:border-blue-500"
+                  className="border border-gray-200 rounded-lg px-2.5 py-1.5 text-xs sm:text-sm outline-none focus:border-blue-500 w-full"
                 />
               </div>
-              <div className="flex items-center gap-2">
-                <label className="text-sm text-gray-600">Đến ngày:</label>
+              <div className="flex flex-col sm:flex-row sm:items-center gap-1 sm:gap-2">
+                <label className="text-xs sm:text-sm text-gray-600 whitespace-nowrap">Đến ngày:</label>
                 <input 
                   type="date" 
                   value={chiEndDate}
                   onChange={e => setChiEndDate(e.target.value)}
-                  className="border border-gray-200 rounded-lg px-3 py-1.5 text-sm outline-none focus:border-blue-500"
+                  className="border border-gray-200 rounded-lg px-2.5 py-1.5 text-xs sm:text-sm outline-none focus:border-blue-500 w-full"
                 />
               </div>
-              {(chiStartDate || chiEndDate || chiTypeFilter !== 'REAL_EXPENSE') && (
+              {(chiStartDate || chiEndDate || chiTypeFilter !== 'REAL_EXPENSE' || hasColFilter) && (
                 <button 
-                  onClick={() => { setChiStartDate(''); setChiEndDate(''); setChiTypeFilter('REAL_EXPENSE'); }}
-                  className="text-sm text-blue-600 hover:text-blue-700 font-medium"
+                  onClick={() => {
+                    setChiStartDate('');
+                    setChiEndDate('');
+                    setChiTypeFilter('REAL_EXPENSE');
+                    setChiColFilters(emptyChiColFilters);
+                  }}
+                  className="text-sm text-blue-600 hover:text-blue-700 font-medium col-span-2 sm:col-span-1 text-left"
                 >
                   Đặt lại bộ lọc
                 </button>
               )}
             </div>
-            <div className="flex items-center gap-2">
+            <div className="flex items-center gap-2 w-full sm:w-auto">
               <button 
                 onClick={exportChiToExcel}
-                className="flex items-center gap-2 bg-blue-600 text-white px-4 py-2 rounded-lg hover:bg-blue-700 transition-colors text-sm font-medium"
+                className="flex-1 sm:flex-initial flex items-center justify-center gap-2 bg-blue-600 text-white px-4 py-2 rounded-lg hover:bg-blue-700 transition-colors text-xs sm:text-sm font-medium"
               >
                 <IconDownload className="w-4 h-4" /> Xuất Excel
               </button>
               <button 
                 onClick={() => setShowAddChiModal(true)}
-                className="flex items-center gap-2 bg-orange-600 text-white px-4 py-2 rounded-lg hover:bg-orange-700 transition-colors text-sm font-medium shadow-sm"
+                className="flex-1 sm:flex-initial flex items-center justify-center gap-2 bg-orange-600 text-white px-4 py-2 rounded-lg hover:bg-orange-700 transition-colors text-xs sm:text-sm font-medium shadow-sm"
               >
                 <IconPlus className="w-4 h-4" /> Thêm Chi
               </button>
             </div>
           </div>
 
-          {/* Thanh phân loại danh sách Chi rõ ràng */}
-          <div className="flex flex-wrap gap-2 pt-2 border-t border-gray-100">
+          {/* Thanh phân loại danh sách Chi: vuốt ngang mượt trên điện thoại, trải đều trên máy tính */}
+          <div className="flex md:flex-wrap overflow-x-auto hide-scrollbar gap-2 pt-2 border-t border-gray-100 -mx-1 px-1 pb-0.5">
             {filterTabs.map(tab => {
               const active = chiTypeFilter === tab.id;
               return (
@@ -719,7 +831,7 @@ export default function FinanceTab({ currentUser }: FinanceTabProps) {
                   key={tab.id}
                   type="button"
                   onClick={() => setChiTypeFilter(tab.id)}
-                  className={`px-3 py-1.5 rounded-lg text-xs sm:text-sm font-medium transition-all flex items-center gap-1.5 ${
+                  className={`px-3 py-1.5 rounded-lg text-xs sm:text-sm font-medium transition-all flex items-center gap-1.5 whitespace-nowrap shrink-0 ${
                     active
                       ? 'bg-orange-600 text-white shadow-sm'
                       : 'bg-gray-100 text-gray-600 hover:bg-gray-200'
@@ -741,48 +853,120 @@ export default function FinanceTab({ currentUser }: FinanceTabProps) {
 
         <div className="bg-white rounded-xl shadow-sm border border-gray-100 overflow-hidden">
           <div
-            className={`p-4 border-b flex flex-wrap justify-between items-center gap-2 ${
+            className={`px-4 py-3 border-b flex flex-wrap justify-between items-center gap-2 ${
               chiTypeFilter === 'PARTNER_DEBT'
                 ? 'bg-purple-50 border-purple-100'
                 : 'bg-orange-50 border-orange-100'
             }`}
           >
             <span
-              className={`font-bold text-sm sm:text-base ${
+              className={`font-bold text-xs sm:text-base ${
                 chiTypeFilter === 'PARTNER_DEBT' ? 'text-purple-900' : 'text-orange-900'
               }`}
             >
               {summaryTitle}
             </span>
             <span
-              className={`font-bold text-xl ${
+              className={`font-bold text-lg sm:text-xl ${
                 chiTypeFilter === 'PARTNER_DEBT' ? 'text-purple-700' : 'text-orange-600'
               }`}
             >
               {formatCurrency(totalFilteredAmount)}
             </span>
           </div>
-          <div className="overflow-x-auto overflow-y-auto max-h-[70vh]">
-            <table className="w-full text-[11px] md:text-sm text-left relative">
-              <thead className="bg-gray-50 text-gray-600 font-medium border-b border-gray-100 sticky top-0 z-20">
+          <div className="overflow-x-auto overflow-y-auto max-h-[62vh] lg:max-h-[68vh] 2xl:max-h-[74vh] overscroll-contain">
+            <table className="w-full min-w-[820px] text-xs sm:text-sm text-left relative">
+              <thead className="bg-gray-50 text-gray-600 font-medium border-b border-gray-200 sticky top-0 z-20 shadow-sm">
                 <tr>
-                  <th className="px-2 md:px-4 py-3 sticky left-0 bg-gray-50 z-30">Ngày</th>
-                  <th className="px-2 md:px-4 py-3">Phân loại</th>
-                  <th className="px-2 md:px-4 py-3">Tên công trình</th>
-                  <th className="px-2 md:px-4 py-3">Hạng mục chi</th>
-                  <th className="px-2 md:px-4 py-3">Nhà cung cấp</th>
-                  <th className="px-2 md:px-4 py-3">Nội dung</th>
-                  <th className="px-2 md:px-4 py-3">Người thực hiện</th>
-                  <th className="px-2 md:px-4 py-3 text-right">Số tiền</th>
-                  <th className="px-2 md:px-4 py-3 text-center">Thao tác</th>
+                  <th className="px-2.5 md:px-3 pt-2.5 pb-1.5 sticky left-0 md:static bg-gray-50 z-30 whitespace-nowrap">Ngày</th>
+                  <th className="px-2 md:px-3 pt-2.5 pb-1.5 whitespace-nowrap">Phân loại</th>
+                  <th className="px-2 md:px-3 pt-2.5 pb-1.5">Tên công trình</th>
+                  <th className="px-2 md:px-3 pt-2.5 pb-1.5">Hạng mục chi</th>
+                  <th className="px-2 md:px-3 pt-2.5 pb-1.5">Nhà cung cấp</th>
+                  <th className="px-2 md:px-3 pt-2.5 pb-1.5">Nội dung</th>
+                  <th className="px-2 md:px-3 pt-2.5 pb-1.5 whitespace-nowrap">Người thực hiện</th>
+                  <th className="px-2 md:px-3 pt-2.5 pb-1.5 text-right whitespace-nowrap">Số tiền</th>
+                  <th className="px-2 md:px-3 pt-2.5 pb-1.5 text-center whitespace-nowrap">Thao tác</th>
+                </tr>
+                {/* Hàng ô nhập tìm kiếm theo từng cột */}
+                <tr className="bg-gray-50 border-t border-gray-100 font-normal">
+                  <th className="px-2 md:px-2.5 pb-2.5 pt-1 sticky left-0 md:static bg-gray-50 z-30">
+                    <ColumnFilterInput
+                      value={chiColFilters.date}
+                      onChange={v => updateColFilter('date', v)}
+                      placeholder="Lọc ngày..."
+                    />
+                  </th>
+                  <th className="px-1.5 md:px-2.5 pb-2.5 pt-1">
+                    <ColumnFilterInput
+                      value={chiColFilters.type}
+                      onChange={v => updateColFilter('type', v)}
+                      placeholder="Lọc loại..."
+                    />
+                  </th>
+                  <th className="px-1.5 md:px-2.5 pb-2.5 pt-1">
+                    <ColumnFilterInput
+                      value={chiColFilters.project}
+                      onChange={v => updateColFilter('project', v)}
+                      placeholder="Tìm công trình..."
+                    />
+                  </th>
+                  <th className="px-1.5 md:px-2.5 pb-2.5 pt-1">
+                    <ColumnFilterInput
+                      value={chiColFilters.category}
+                      onChange={v => updateColFilter('category', v)}
+                      placeholder="Tìm hạng mục..."
+                    />
+                  </th>
+                  <th className="px-1.5 md:px-2.5 pb-2.5 pt-1">
+                    <ColumnFilterInput
+                      value={chiColFilters.partner}
+                      onChange={v => updateColFilter('partner', v)}
+                      placeholder="Tìm nhà cung cấp..."
+                    />
+                  </th>
+                  <th className="px-1.5 md:px-2.5 pb-2.5 pt-1">
+                    <ColumnFilterInput
+                      value={chiColFilters.content}
+                      onChange={v => updateColFilter('content', v)}
+                      placeholder="Tìm nội dung..."
+                    />
+                  </th>
+                  <th className="px-1.5 md:px-2.5 pb-2.5 pt-1">
+                    <ColumnFilterInput
+                      value={chiColFilters.executor}
+                      onChange={v => updateColFilter('executor', v)}
+                      placeholder="Tìm người..."
+                    />
+                  </th>
+                  <th className="px-1.5 md:px-2.5 pb-2.5 pt-1">
+                    <ColumnFilterInput
+                      value={chiColFilters.amount}
+                      onChange={v => updateColFilter('amount', v)}
+                      placeholder="Lọc tiền..."
+                      alignRight={true}
+                    />
+                  </th>
+                  <th className="px-1.5 md:px-2.5 pb-2.5 pt-1 text-center">
+                    {hasColFilter && (
+                      <button
+                        type="button"
+                        onClick={() => setChiColFilters(emptyChiColFilters)}
+                        className="text-[11px] font-semibold text-red-600 bg-red-50 hover:bg-red-100 border border-red-200 px-2 py-1 rounded-lg whitespace-nowrap transition-colors"
+                        title="Xóa toàn bộ lọc cột"
+                      >
+                        Xóa lọc
+                      </button>
+                    )}
+                  </th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-gray-100">
                 {filtered.length > 0 && (
                   <tr className="bg-orange-50/80 font-bold border-b-2 border-orange-200">
-                    <td colSpan={7} className="px-2 md:px-4 py-3 text-right text-gray-900 sticky left-0 z-10 bg-orange-50/80">Tổng cộng:</td>
-                    <td className="px-2 md:px-4 py-3 text-right text-orange-600">{formatCurrency(totalFilteredAmount)}</td>
-                    <td className="px-2 md:px-4 py-3"></td>
+                    <td colSpan={7} className="px-2.5 md:px-4 py-3 text-right text-gray-900 bg-orange-50/80">Tổng cộng:</td>
+                    <td className="px-2.5 md:px-4 py-3 text-right text-orange-600 whitespace-nowrap">{formatCurrency(totalFilteredAmount)}</td>
+                    <td className="px-2.5 md:px-4 py-3"></td>
                   </tr>
                 )}
                 {filtered.map(({ tx: t, meta }) => {
@@ -798,29 +982,36 @@ export default function FinanceTab({ currentUser }: FinanceTabProps) {
 
                   return (
                     <tr key={t.id} className="hover:bg-gray-50">
-                      <td className="px-2 md:px-4 py-3 text-gray-900 sticky left-0 bg-white z-10 whitespace-nowrap">
+                      <td className="px-2.5 md:px-4 py-3 text-gray-900 sticky left-0 md:static bg-white z-10 whitespace-nowrap">
                         {new Date(t.date).toLocaleDateString('vi-VN')}
                       </td>
-                      <td className="px-2 md:px-4 py-3 whitespace-nowrap">
+                      <td className="px-2.5 md:px-4 py-3 whitespace-nowrap">
                         <span className={`px-2 py-0.5 rounded-full text-[11px] font-semibold ${meta.badgeClass}`}>
                           {meta.label}
                         </span>
                       </td>
-                      <td className="px-2 md:px-4 py-3 font-medium text-gray-900">{customer?.name || '-'}</td>
-                      <td className="px-2 md:px-4 py-3 text-gray-600">{category?.name || '-'}</td>
-                      <td className="px-2 md:px-4 py-3 text-gray-600">{partner?.name || '-'}</td>
-                      <td className="px-2 md:px-4 py-3 text-gray-600">{t.content || t.note || '-'}</td>
-                      <td className="px-2 md:px-4 py-3 text-gray-600">{t.executor || '-'}</td>
-                      <td className="px-2 md:px-4 py-3 text-right text-orange-600 font-medium whitespace-nowrap">
+                      <td className="px-2.5 md:px-4 py-3 font-medium text-gray-900">
+                        {customer?.name ||
+                          (meta.kind === 'WORKSHOP_MATERIAL' ? (
+                            <span className="text-xs font-normal italic text-rose-700">Xưởng dùng chung</span>
+                          ) : (
+                            '-'
+                          ))}
+                      </td>
+                      <td className="px-2.5 md:px-4 py-3 text-gray-600">{category?.name || '-'}</td>
+                      <td className="px-2.5 md:px-4 py-3 text-gray-600">{partner?.name || '-'}</td>
+                      <td className="px-2.5 md:px-4 py-3 text-gray-600 min-w-[200px]">{t.content || t.note || '-'}</td>
+                      <td className="px-2.5 md:px-4 py-3 text-gray-600 whitespace-nowrap">{t.executor || '-'}</td>
+                      <td className="px-2.5 md:px-4 py-3 text-right text-orange-600 font-medium whitespace-nowrap">
                         {formatCurrency(meta.amount)}
                       </td>
-                      <td className="px-2 md:px-4 py-3 text-center">
+                      <td className="px-2.5 md:px-4 py-3 text-center">
                         {isInventoryLinked ? (
-                          <span className="text-[11px] text-gray-400 italic">Tại Kho</span>
+                          <span className="text-[11px] text-gray-400 italic whitespace-nowrap">Tại Kho</span>
                         ) : (
-                          <div className="flex items-center justify-center gap-2">
-                            <button onClick={() => setEditingChi(t)} className="text-blue-600 hover:text-blue-800 p-1" title="Sửa"><IconEdit className="w-4 h-4" /></button>
-                            <button onClick={() => { if(window.confirm('Xóa bản ghi này?')) apiDeletePartnerTransaction(t.id); }} className="text-red-600 hover:text-red-800 p-1" title="Xóa"><IconTrash className="w-4 h-4" /></button>
+                          <div className="flex items-center justify-center gap-1.5">
+                            <button onClick={() => setEditingChi(t)} className="text-blue-600 hover:bg-blue-50 p-1.5 rounded-lg" title="Sửa"><IconEdit className="w-4 h-4" /></button>
+                            <button onClick={() => { if(window.confirm('Xóa bản ghi này?')) apiDeletePartnerTransaction(t.id); }} className="text-red-600 hover:bg-red-50 p-1.5 rounded-lg" title="Xóa"><IconTrash className="w-4 h-4" /></button>
                           </div>
                         )}
                       </td>
@@ -876,63 +1067,109 @@ export default function FinanceTab({ currentUser }: FinanceTabProps) {
   if (summaryEndDate) overallRealChiTx = overallRealChiTx.filter(item => item.tx.date <= summaryEndDate);
   const totalRealExpense = overallRealChiTx.reduce((sum, item) => sum + item.meta.amount, 0);
 
+  const totalProjectRealChi = overallRealChiTx
+    .filter(
+      item =>
+        item.meta.kind === 'PARTNER_MATERIAL' ||
+        item.meta.kind === 'PROJECT_DIRECT' ||
+        item.meta.kind === 'PROJECT_WAREHOUSE'
+    )
+    .reduce((sum, item) => sum + item.meta.amount, 0);
+  const totalWorkshopChi = overallRealChiTx
+    .filter(item => item.meta.kind === 'WORKSHOP_MATERIAL')
+    .reduce((sum, item) => sum + item.meta.amount, 0);
+  const totalCompanyGenChi = overallRealChiTx
+    .filter(item => item.meta.kind === 'COMPANY_GENERAL')
+    .reduce((sum, item) => sum + item.meta.amount, 0);
+
   const totalGiaTriHD = reportData.reduce((sum, r) => sum + r.giaTriHD, 0);
+  const totalReportChiCT = reportData.reduce((sum, r) => sum + r.tongChi, 0);
   const totalLoiNhuan = reportData.reduce((sum, r) => sum + r.loiNhuan, 0);
   const tongDoanhThu = totalOverallThu - totalRealExpense - totalInventoryValue;
 
   return (
-    <div className="p-4 md:p-6 max-w-7xl mx-auto space-y-6 relative pb-24">
-      <div className="flex justify-between items-center">
-        <div>
-          <h1 className="text-2xl font-bold text-gray-900 uppercase">QUẢN LÝ TÀI CHÍNH</h1>
-          <p className="text-gray-500 text-sm mt-1">Quản lý thu chi và lợi nhuận công trình</p>
-        </div>
+    <div className="w-full mx-auto space-y-3 sm:space-y-4 lg:space-y-5 relative pb-12 sm:pb-16">
+      <div className="flex flex-col sm:flex-row sm:items-baseline justify-between gap-1">
+        <h1 className="text-lg sm:text-xl lg:text-2xl font-bold text-gray-900 uppercase">QUẢN LÝ TÀI CHÍNH</h1>
+        <p className="text-gray-500 text-xs sm:text-sm">Quản lý thu chi và lợi nhuận công trình</p>
       </div>
 
-      {/* Summary Metrics: 1 Hero Card (Tổng Doanh Thu) + 3 Cards Aligned in 1 Row */}
-      <div className="space-y-4">
+      {/* Summary Metrics: Full-width responsive layout across Mobile, Laptop & Widescreen */}
+      <div className="space-y-2.5 sm:space-y-3.5">
         {/* Ô nổi bật nhất: TỔNG DOANH THU = Tổng thu - Tổng chi - Tồn kho */}
-        <div className="bg-gradient-to-r from-emerald-500 via-green-600 to-emerald-600 rounded-3xl p-6 md:p-8 shadow-xl shadow-emerald-500/20 flex flex-col items-center justify-center text-white border border-emerald-400/30 transform transition-transform hover:scale-[1.01]">
-          <span className="text-emerald-50 text-sm md:text-lg font-bold uppercase tracking-widest mb-1.5">
+        <div className="relative bg-gradient-to-r from-emerald-500 via-green-600 to-emerald-600 rounded-2xl sm:rounded-3xl py-4 px-10 sm:py-5 sm:px-12 2xl:py-7 shadow-lg shadow-emerald-500/20 flex flex-col items-center justify-center text-white border border-emerald-400/30 transition-transform sm:hover:scale-[1.005]">
+          <button
+            type="button"
+            onClick={() => setActiveMetricInfo('DOANH_THU')}
+            title="Xem công thức & giải thích Tổng Doanh Thu"
+            className="absolute top-2.5 right-2.5 sm:top-3.5 sm:right-3.5 w-7 h-7 sm:w-8 sm:h-8 rounded-full bg-white/20 hover:bg-white/35 active:scale-95 flex items-center justify-center text-white transition-all backdrop-blur-sm"
+          >
+            <IconInfo className="w-4 h-4 sm:w-5 sm:h-5" />
+          </button>
+          <span className="text-emerald-50 text-xs sm:text-sm lg:text-base font-bold uppercase tracking-widest mb-1 text-center">
             TỔNG DOANH THU
           </span>
-          <span className="text-3xl sm:text-4xl md:text-5xl font-black tracking-tight text-center">
+          <span className="text-2xl sm:text-4xl xl:text-5xl font-black tracking-tight text-center">
             {formatCurrency(tongDoanhThu)}
           </span>
         </div>
 
-        {/* 3 ô còn lại xếp cùng 1 hàng */}
-        <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-          <div className="bg-gradient-to-r from-blue-500 to-blue-600 rounded-2xl p-5 shadow-md flex flex-col items-center justify-center text-white transform transition-transform hover:scale-[1.02]">
-            <span className="text-blue-100 text-xs md:text-sm font-semibold uppercase tracking-wider mb-1 text-center">
+        {/* 3 ô còn lại xếp cùng 1 hàng trên màn hình máy tính & máy tính bảng */}
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 sm:gap-3.5 lg:gap-4">
+          <div className="relative bg-gradient-to-r from-blue-500 to-blue-600 rounded-xl sm:rounded-2xl py-3.5 px-9 sm:py-4 sm:px-10 2xl:py-5 shadow-md flex flex-col items-center justify-center text-white transition-transform sm:hover:scale-[1.01]">
+            <button
+              type="button"
+              onClick={() => setActiveMetricInfo('GIA_TRI_HD')}
+              title="Xem công thức & giải thích Tổng giá trị HĐ (hiệu chỉnh)"
+              className="absolute top-2.5 right-2.5 sm:top-3 sm:right-3 w-6 h-6 sm:w-7 sm:h-7 rounded-full bg-white/20 hover:bg-white/35 active:scale-95 flex items-center justify-center text-white transition-all backdrop-blur-sm"
+            >
+              <IconInfo className="w-3.5 h-3.5 sm:w-4 sm:h-4" />
+            </button>
+            <span className="text-blue-100 text-xs lg:text-sm font-semibold uppercase tracking-wider mb-1 text-center">
               Tổng giá trị HĐ (hiệu chỉnh)
             </span>
-            <span className="text-xl md:text-2xl lg:text-3xl font-black text-center">
+            <span className="text-lg sm:text-xl lg:text-2xl 2xl:text-3xl font-black text-center">
               {formatCurrency(totalGiaTriHD)}
             </span>
           </div>
 
-          <div className="bg-gradient-to-r from-indigo-500 to-indigo-600 rounded-2xl p-5 shadow-md flex flex-col items-center justify-center text-white transform transition-transform hover:scale-[1.02]">
-            <span className="text-indigo-100 text-xs md:text-sm font-semibold uppercase tracking-wider mb-1 text-center">
+          <div className="relative bg-gradient-to-r from-indigo-500 to-indigo-600 rounded-xl sm:rounded-2xl py-3.5 px-9 sm:py-4 sm:px-10 2xl:py-5 shadow-md flex flex-col items-center justify-center text-white transition-transform sm:hover:scale-[1.01]">
+            <button
+              type="button"
+              onClick={() => setActiveMetricInfo('LOI_NHUAN')}
+              title="Xem công thức & giải thích Tổng lợi nhuận"
+              className="absolute top-2.5 right-2.5 sm:top-3 sm:right-3 w-6 h-6 sm:w-7 sm:h-7 rounded-full bg-white/20 hover:bg-white/35 active:scale-95 flex items-center justify-center text-white transition-all backdrop-blur-sm"
+            >
+              <IconInfo className="w-3.5 h-3.5 sm:w-4 sm:h-4" />
+            </button>
+            <span className="text-indigo-100 text-xs lg:text-sm font-semibold uppercase tracking-wider mb-1 text-center">
               Tổng lợi nhuận
             </span>
-            <span className="text-xl md:text-2xl lg:text-3xl font-black text-center">
+            <span className="text-lg sm:text-xl lg:text-2xl 2xl:text-3xl font-black text-center">
               {formatCurrency(totalLoiNhuan)}
             </span>
           </div>
 
-          <div className="bg-gradient-to-r from-amber-500 to-orange-500 rounded-2xl p-5 shadow-md flex flex-col items-center justify-center text-white transform transition-transform hover:scale-[1.02]">
-            <span className="text-amber-100 text-xs md:text-sm font-semibold uppercase tracking-wider mb-1 text-center">
+          <div className="relative bg-gradient-to-r from-amber-500 to-orange-500 rounded-xl sm:rounded-2xl py-3.5 px-9 sm:py-4 sm:px-10 2xl:py-5 shadow-md flex flex-col items-center justify-center text-white transition-transform sm:hover:scale-[1.01]">
+            <button
+              type="button"
+              onClick={() => setActiveMetricInfo('TON_KHO')}
+              title="Xem công thức & giải thích Tồn kho"
+              className="absolute top-2.5 right-2.5 sm:top-3 sm:right-3 w-6 h-6 sm:w-7 sm:h-7 rounded-full bg-white/20 hover:bg-white/35 active:scale-95 flex items-center justify-center text-white transition-all backdrop-blur-sm"
+            >
+              <IconInfo className="w-3.5 h-3.5 sm:w-4 sm:h-4" />
+            </button>
+            <span className="text-amber-100 text-xs lg:text-sm font-semibold uppercase tracking-wider mb-1 text-center">
               Tồn kho
             </span>
-            <span className="text-xl md:text-2xl lg:text-3xl font-black text-center">
+            <span className="text-lg sm:text-xl lg:text-2xl 2xl:text-3xl font-black text-center">
               {formatCurrency(totalInventoryValue)}
             </span>
           </div>
         </div>
       </div>
 
-      <div className="flex border-b border-gray-200 overflow-x-auto">
+      <div className="flex border-b border-gray-200 overflow-x-auto hide-scrollbar">
         <button
           className={`px-4 py-2 font-medium text-sm border-b-2 transition-colors whitespace-nowrap ${activeSubTab === 'report' ? 'border-blue-600 text-blue-600' : 'border-transparent text-gray-500 hover:text-gray-700 hover:border-gray-300'}`}
           onClick={() => setActiveSubTab('report')}
@@ -956,6 +1193,28 @@ export default function FinanceTab({ currentUser }: FinanceTabProps) {
       {activeSubTab === 'report' && renderReport()}
       {activeSubTab === 'thu' && renderThuList()}
       {activeSubTab === 'chi' && renderChiList()}
+
+      {activeMetricInfo && (
+        <MetricFormulaModal
+          metric={activeMetricInfo}
+          onClose={() => setActiveMetricInfo(null)}
+          formatCurrency={formatCurrency}
+          stats={{
+            tongDoanhThu,
+            totalOverallThu,
+            totalRealExpense,
+            totalProjectRealChi,
+            totalWorkshopChi,
+            totalCompanyGenChi,
+            totalInventoryValue,
+            totalGiaTriHD,
+            totalReportChiCT,
+            totalLoiNhuan,
+            projectsCount: reportData.length,
+            inventoryItemsCount: inventoryItems.length
+          }}
+        />
+      )}
 
       {(showAddThuModal || editingThu) && (
         <AddThuModal 
@@ -1070,14 +1329,17 @@ export default function FinanceTab({ currentUser }: FinanceTabProps) {
                       )}
                       {partnerTransactions.filter(t => t.customerId === selectedProjectReport.id && (t.purchaseAmount > 0 || (financeCategories.some(c => c.id === t.productId) && t.paidAmount > 0))).map(t => {
                         const partner = partners.find(p => p.id === t.partnerId);
-                        const category = products.find(p => p.id === t.productId) || financeCategories.find(c => c.id === t.productId);
+                        const category =
+                          t.productId === 'INVENTORY_EXPORT'
+                            ? { name: 'Xuất kho' }
+                            : products.find(p => p.id === t.productId) || financeCategories.find(c => c.id === t.productId);
                         return (
                           <tr key={t.id} className="hover:bg-gray-50">
                             <td className="px-4 py-2">{new Date(t.date).toLocaleDateString('vi-VN')}</td>
-                            <td className="px-4 py-2">{category?.name || 'N/A'}</td>
+                            <td className="px-4 py-2">{category?.name || '-'}</td>
                             <td className="px-4 py-2">{partner?.name || '-'}</td>
                             <td className="px-4 py-2 text-right text-orange-600 font-medium">{formatCurrency(t.purchaseAmount || t.paidAmount)}</td>
-                            <td className="px-4 py-2 text-gray-600">{t.content || '-'}</td>
+                            <td className="px-4 py-2 text-gray-600">{t.content || t.note || '-'}</td>
                           </tr>
                         );
                       })}
@@ -1097,6 +1359,46 @@ export default function FinanceTab({ currentUser }: FinanceTabProps) {
   );
 }
 
+function ColumnFilterInput({
+  value,
+  onChange,
+  placeholder,
+  alignRight = false
+}: {
+  value: string;
+  onChange: (val: string) => void;
+  placeholder: string;
+  alignRight?: boolean;
+}) {
+  return (
+    <div className="relative min-w-[78px]">
+      <input
+        type="text"
+        value={value}
+        onChange={e => onChange(e.target.value)}
+        placeholder={placeholder}
+        className={`w-full rounded-lg border px-2 py-1 text-xs outline-none transition-colors ${
+          alignRight ? 'text-right pr-5' : 'pr-5'
+        } ${
+          value
+            ? 'border-orange-400 bg-orange-50/50 text-gray-900 font-medium'
+            : 'border-gray-200 bg-white text-gray-700 focus:border-orange-400'
+        }`}
+      />
+      {value && (
+        <button
+          type="button"
+          onClick={() => onChange('')}
+          className="absolute right-1 top-1/2 -translate-y-1/2 text-gray-400 hover:text-gray-700 p-0.5"
+          title="Xóa ô này"
+        >
+          <IconX className="w-3 h-3" />
+        </button>
+      )}
+    </div>
+  );
+}
+
 function CurrencyInput({ value, onChange, label, required = false }: any) {
   const displayValue = value ? new Intl.NumberFormat('vi-VN').format(Number(value)) : '';
   const handleChange = (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -1108,7 +1410,7 @@ function CurrencyInput({ value, onChange, label, required = false }: any) {
   return (
     <div>
       <label className="block text-sm font-medium text-gray-700 mb-1">{label}</label>
-      <input type="text" value={displayValue} onChange={handleChange} className="w-full border border-gray-300 rounded-xl px-4 py-2.5 outline-none focus:border-blue-500" required={required} />
+      <input type="text" inputMode="numeric" value={displayValue} onChange={handleChange} className="w-full border border-gray-300 rounded-xl px-4 py-2.5 outline-none focus:border-blue-500" required={required} />
     </div>
   );
 }
@@ -1119,13 +1421,17 @@ function SearchableSelect({ options, value, onChange, placeholder }: { options: 
   const wrapperRef = React.useRef<HTMLDivElement>(null);
 
   useEffect(() => {
-    function handleClickOutside(event: MouseEvent) {
+    function handleClickOutside(event: MouseEvent | TouchEvent) {
       if (wrapperRef.current && !wrapperRef.current.contains(event.target as Node)) {
         setIsOpen(false);
       }
     }
     document.addEventListener("mousedown", handleClickOutside);
-    return () => document.removeEventListener("mousedown", handleClickOutside);
+    document.addEventListener("touchstart", handleClickOutside, { passive: true });
+    return () => {
+      document.removeEventListener("mousedown", handleClickOutside);
+      document.removeEventListener("touchstart", handleClickOutside);
+    };
   }, []);
 
   const selectedOption = options.find(o => o.id === value);
@@ -1315,14 +1621,18 @@ function SingleGroupCategorySelect({
   const wrapperRef = React.useRef<HTMLDivElement>(null);
 
   useEffect(() => {
-    function handleClickOutside(event: MouseEvent) {
+    function handleClickOutside(event: MouseEvent | TouchEvent) {
       if (wrapperRef.current && !wrapperRef.current.contains(event.target as Node)) {
         setIsOpen(false);
         setSearchTerm('');
       }
     }
     document.addEventListener("mousedown", handleClickOutside);
-    return () => document.removeEventListener("mousedown", handleClickOutside);
+    document.addEventListener("touchstart", handleClickOutside, { passive: true });
+    return () => {
+      document.removeEventListener("mousedown", handleClickOutside);
+      document.removeEventListener("touchstart", handleClickOutside);
+    };
   }, []);
 
   const isPartnerMaterial = mode === 'PARTNER_MATERIAL';
@@ -1450,6 +1760,9 @@ function AddChiModal({
     if (!initialData.customerId && initialData.partnerId && (initialData.paidAmount || 0) > 0 && (initialData.purchaseAmount || 0) === 0) {
       return 'PARTNER_DEBT';
     }
+    if (initialData.partnerId && (initialData.purchaseAmount || 0) > 0) {
+      return 'PARTNER_MATERIAL';
+    }
     if (initialData.customerId) return 'PROJECT_DIRECT';
     return 'COMPANY_GENERAL';
   };
@@ -1460,9 +1773,8 @@ function AddChiModal({
   const [productId, setProductId] = useState(initialData?.productId || '');
   const [customerId, setCustomerId] = useState(initialData?.customerId || '');
   const [partnerId, setPartnerId] = useState(initialData?.partnerId || '');
-  const [content, setContent] = useState(initialData?.content || '');
+  const [content, setContent] = useState(initialData?.content || initialData?.note || '');
   const [executor, setExecutor] = useState(initialData?.executor || currentUser.name);
-  const [note] = useState(initialData?.note || '');
   const [isPaidDirectly, setIsPaidDirectly] = useState(() => {
     if (initialData?.purchaseAmount > 0 && initialData?.paidAmount === initialData?.purchaseAmount) return true;
     return false;
@@ -1517,8 +1829,8 @@ function AddChiModal({
       return;
     }
 
-    if (expenseMode === 'PARTNER_MATERIAL' && (!customerId || !partnerId)) {
-      alert('Mục "Vật tư đối tác" bắt buộc chọn đầy đủ Tên Công Trình và Chọn Đối Tác.');
+    if (expenseMode === 'PARTNER_MATERIAL' && !partnerId) {
+      alert('Mục "Vật tư đối tác" bắt buộc chọn Đối Tác (Nhà cung cấp).');
       return;
     }
 
@@ -1579,7 +1891,7 @@ function AddChiModal({
       quantity: initialData?.quantity || 1,
       purchaseAmount: finalPurchaseAmount,
       paidAmount: finalPaidAmount,
-      note,
+      note: content,
       createdAt: initialData?.createdAt || new Date().toISOString(),
       createdBy: initialData?.createdBy || currentUser.id
     };
@@ -1613,7 +1925,7 @@ function AddChiModal({
     {
       id: 'PARTNER_MATERIAL',
       title: 'Vật tư đối tác',
-      subtitle: 'Lấy hàng đối tác chi cho CT',
+      subtitle: 'Cho Công trình hoặc Xưởng chung',
       activeStyle: 'border-orange-500 bg-orange-50 text-orange-900 ring-2 ring-orange-200'
     },
     {
@@ -1637,8 +1949,8 @@ function AddChiModal({
   ];
 
   return (
-    <div className="fixed inset-0 bg-black/60 backdrop-blur-sm flex items-center justify-center z-50 p-2 sm:p-4 animate-in fade-in duration-200">
-      <div className="bg-white rounded-2xl w-full max-w-2xl overflow-hidden shadow-2xl animate-in zoom-in-95 duration-200 flex flex-col max-h-[95vh] sm:max-h-[92vh]">
+    <div className="fixed inset-0 bg-black/60 backdrop-blur-sm flex items-end sm:items-center justify-center z-50 sm:p-4 animate-in fade-in duration-200">
+      <div className="bg-white rounded-t-3xl sm:rounded-2xl w-full max-w-2xl overflow-hidden shadow-2xl animate-in slide-in-from-bottom-full sm:slide-in-from-bottom-0 sm:zoom-in-95 duration-200 flex flex-col max-h-[92vh] pb-safe">
         <div className="p-4 border-b border-gray-100 flex justify-between items-center bg-gray-50 shrink-0">
           <div>
             <h3 className="font-bold text-lg text-gray-900">{initialData ? 'Sửa Phiếu Chi' : 'Thêm Phiếu Chi'}</h3>
@@ -1819,17 +2131,32 @@ function AddChiModal({
               )}
             </div>
 
-            {/* Tên Công Trình: Chỉ hiện khi chọn "Vật tư đối tác" hoặc "Chi trực tiếp Công trình" */}
+            {/* Tên Công Trình: Bắt buộc với "Chi trực tiếp CT", tùy chọn (để trống = Xưởng chung) với "Vật tư đối tác" */}
             {(expenseMode === 'PARTNER_MATERIAL' || expenseMode === 'PROJECT_DIRECT') && (
               <div>
                 <label className="block text-sm font-medium text-gray-700 mb-1">
-                  Tên Công Trình <span className="text-red-500">*</span>
+                  Tên Công Trình{' '}
+                  {expenseMode === 'PROJECT_DIRECT' ? (
+                    <span className="text-red-500">*</span>
+                  ) : (
+                    <span className="text-xs font-normal text-gray-500">
+                      (Để "Dùng chung Xưởng" nếu phân bổ nhiều CT)
+                    </span>
+                  )}
                 </label>
                 <SearchableSelect
-                  options={[{ id: '', name: '-- Chọn công trình --' }, ...customers]}
+                  options={
+                    expenseMode === 'PARTNER_MATERIAL'
+                      ? [{ id: '', name: '-- Dùng chung Xưởng (Nhiều công trình) --' }, ...customers]
+                      : [{ id: '', name: '-- Chọn công trình --' }, ...customers]
+                  }
                   value={customerId}
                   onChange={setCustomerId}
-                  placeholder="-- Chọn công trình --"
+                  placeholder={
+                    expenseMode === 'PARTNER_MATERIAL'
+                      ? '-- Dùng chung Xưởng (Nhiều công trình) --'
+                      : '-- Chọn công trình --'
+                  }
                 />
               </div>
             )}
@@ -1895,6 +2222,307 @@ function AddChiModal({
             className="w-full bg-orange-600 text-white font-bold py-3 rounded-xl hover:bg-orange-700 transition-colors shadow-sm"
           >
             {initialData ? 'Cập Nhật Phiếu Chi' : 'Lưu Phiếu Chi'}
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function MetricFormulaModal({
+  metric,
+  onClose,
+  formatCurrency,
+  stats
+}: {
+  metric: 'DOANH_THU' | 'GIA_TRI_HD' | 'LOI_NHUAN' | 'TON_KHO';
+  onClose: () => void;
+  formatCurrency: (val: number) => string;
+  stats: {
+    tongDoanhThu: number;
+    totalOverallThu: number;
+    totalRealExpense: number;
+    totalProjectRealChi: number;
+    totalWorkshopChi: number;
+    totalCompanyGenChi: number;
+    totalInventoryValue: number;
+    totalGiaTriHD: number;
+    totalReportChiCT: number;
+    totalLoiNhuan: number;
+    projectsCount: number;
+    inventoryItemsCount: number;
+  };
+}) {
+  const headerTheme =
+    metric === 'DOANH_THU'
+      ? 'from-emerald-500 to-green-600'
+      : metric === 'GIA_TRI_HD'
+      ? 'from-blue-500 to-blue-600'
+      : metric === 'LOI_NHUAN'
+      ? 'from-indigo-500 to-indigo-600'
+      : 'from-amber-500 to-orange-500';
+
+  const title =
+    metric === 'DOANH_THU'
+      ? 'Tổng Doanh Thu (Tiền Sạch Cầm Về)'
+      : metric === 'GIA_TRI_HD'
+      ? 'Tổng Giá Trị HĐ (Hiệu Chỉnh)'
+      : metric === 'LOI_NHUAN'
+      ? 'Tổng Lợi Nhuận Công Trình'
+      : 'Giá Trị Hàng Tồn Kho';
+
+  const mainValue =
+    metric === 'DOANH_THU'
+      ? stats.tongDoanhThu
+      : metric === 'GIA_TRI_HD'
+      ? stats.totalGiaTriHD
+      : metric === 'LOI_NHUAN'
+      ? stats.totalLoiNhuan
+      : stats.totalInventoryValue;
+
+  return (
+    <div
+      className="fixed inset-0 bg-black/60 backdrop-blur-sm flex items-end sm:items-center justify-center z-[60] sm:p-4 animate-in fade-in duration-200"
+      onClick={onClose}
+    >
+      <div
+        className="bg-white rounded-t-3xl sm:rounded-2xl w-full max-w-xl overflow-hidden shadow-2xl animate-in slide-in-from-bottom-full sm:slide-in-from-bottom-0 sm:zoom-in-95 duration-200 flex flex-col max-h-[90vh] pb-safe"
+        onClick={e => e.stopPropagation()}
+      >
+        {/* Colored Header */}
+        <div className={`bg-gradient-to-r ${headerTheme} p-4 sm:p-5 text-white flex items-start justify-between gap-3 shrink-0`}>
+          <div>
+            <div className="text-xs font-semibold uppercase tracking-wider text-white/80 mb-0.5">
+              Công thức & Giải thích chỉ số
+            </div>
+            <h3 className="font-bold text-lg sm:text-xl leading-snug">{title}</h3>
+            <div className="text-2xl sm:text-3xl font-black mt-1">
+              {formatCurrency(mainValue)} đ
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            className="p-2 rounded-full bg-white/20 hover:bg-white/30 text-white transition-colors shrink-0"
+          >
+            <IconX className="w-5 h-5" />
+          </button>
+        </div>
+
+        {/* Body */}
+        <div className="p-4 sm:p-6 overflow-y-auto space-y-4 text-sm text-gray-700">
+          {metric === 'DOANH_THU' && (
+            <>
+              <div>
+                <h4 className="text-xs font-bold uppercase tracking-wider text-gray-500 mb-2">
+                  1. Công thức tính
+                </h4>
+                <div className="bg-emerald-50 border border-emerald-200 rounded-xl p-3.5 text-center font-bold text-emerald-950 text-sm sm:text-base">
+                  Tổng Doanh Thu = Tổng Thu − Tổng Chi Phí Thực Tế − Tồn Kho
+                </div>
+              </div>
+
+              <div>
+                <h4 className="text-xs font-bold uppercase tracking-wider text-gray-500 mb-2">
+                  2. Phép tính chi tiết từ số liệu hiện tại
+                </h4>
+                <div className="border border-gray-200 rounded-xl divide-y divide-gray-100 overflow-hidden">
+                  <div className="px-3.5 py-2.5 flex justify-between items-center bg-white">
+                    <span>(+) Tổng Thu thực tế (khách đã thanh toán)</span>
+                    <span className="font-bold text-green-600">+{formatCurrency(stats.totalOverallThu)} đ</span>
+                  </div>
+                  <div className="px-3.5 py-2.5 bg-gray-50/70 space-y-1.5">
+                    <div className="flex justify-between items-center">
+                      <span>(−) Tổng Chi Phí Thực Tế</span>
+                      <span className="font-bold text-orange-600">−{formatCurrency(stats.totalRealExpense)} đ</span>
+                    </div>
+                    <div className="pl-3 border-l-2 border-orange-200 text-xs text-gray-500 space-y-1">
+                      <div className="flex justify-between">
+                        <span>• Chi các Công trình (vật tư ĐT, xuất kho, chi thẳng CT):</span>
+                        <span className="font-medium text-gray-700">{formatCurrency(stats.totalProjectRealChi)} đ</span>
+                      </div>
+                      <div className="flex justify-between">
+                        <span>• Vật tư Xưởng chung (gỗ tự nhiên, vật tư phụ...):</span>
+                        <span className="font-medium text-gray-700">{formatCurrency(stats.totalWorkshopChi)} đ</span>
+                      </div>
+                      <div className="flex justify-between">
+                        <span>• Chi chung Công ty (điện nước, văn phòng...):</span>
+                        <span className="font-medium text-gray-700">{formatCurrency(stats.totalCompanyGenChi)} đ</span>
+                      </div>
+                    </div>
+                  </div>
+                  <div className="px-3.5 py-2.5 flex justify-between items-center bg-white">
+                    <span>(−) Giá trị hàng đang Tồn Kho</span>
+                    <span className="font-bold text-amber-600">−{formatCurrency(stats.totalInventoryValue)} đ</span>
+                  </div>
+                  <div className="px-3.5 py-3 flex justify-between items-center bg-emerald-50 font-bold text-emerald-950">
+                    <span>(=) Tổng Doanh Thu còn lại</span>
+                    <span className="text-base text-emerald-700">{formatCurrency(stats.tongDoanhThu)} đ</span>
+                  </div>
+                </div>
+              </div>
+
+              <div>
+                <h4 className="text-xs font-bold uppercase tracking-wider text-gray-500 mb-1.5">
+                  3. Giải thích ý nghĩa
+                </h4>
+                <ul className="list-disc list-outside ml-4 space-y-1.5 text-gray-600 leading-relaxed text-xs sm:text-sm">
+                  <li>
+                    Cho biết <strong>số tiền sạch thực tế công ty cầm về</strong> sau khi lấy tổng tiền đã thu của khách trừ hết mọi chi phí thực tế phát sinh (kể cả vật tư đang mua nợ đối tác phải trả) và trừ phần vốn đang nằm trong hàng tồn kho.
+                  </li>
+                  <li>
+                    <strong>Không bị trừ trùng lặp:</strong> Các lệnh <em>Trả nợ đối tác</em> không bị trừ lại lần 2 (vì đã tính vào chi phí ngay lúc lấy hàng); các phiếu <em>Nhập kho</em> cũng không bị trừ trùng (vì phần đã xuất dùng nằm trong <em>Chi Công trình</em>, phần chưa dùng nằm ở <em>Tồn kho</em>).
+                  </li>
+                </ul>
+              </div>
+            </>
+          )}
+
+          {metric === 'GIA_TRI_HD' && (
+            <>
+              <div>
+                <h4 className="text-xs font-bold uppercase tracking-wider text-gray-500 mb-2">
+                  1. Công thức tính
+                </h4>
+                <div className="bg-blue-50 border border-blue-200 rounded-xl p-3.5 text-center font-bold text-blue-950 text-sm sm:text-base">
+                  Tổng Giá Trị HĐ = Tổng cộng Giá trị hiệu chỉnh của các công trình
+                </div>
+              </div>
+
+              <div>
+                <h4 className="text-xs font-bold uppercase tracking-wider text-gray-500 mb-2">
+                  2. Chi tiết số liệu hiện tại
+                </h4>
+                <div className="border border-gray-200 rounded-xl divide-y divide-gray-100 overflow-hidden">
+                  <div className="px-3.5 py-2.5 flex justify-between items-center bg-white">
+                    <span>Số lượng công trình đang tổng hợp</span>
+                    <span className="font-bold text-gray-900">{stats.projectsCount} công trình</span>
+                  </div>
+                  <div className="px-3.5 py-3 flex justify-between items-center bg-blue-50 font-bold text-blue-950">
+                    <span>(=) Tổng Giá Trị HĐ (Hiệu chỉnh)</span>
+                    <span className="text-base text-blue-700">{formatCurrency(stats.totalGiaTriHD)} đ</span>
+                  </div>
+                </div>
+              </div>
+
+              <div>
+                <h4 className="text-xs font-bold uppercase tracking-wider text-gray-500 mb-1.5">
+                  3. Giải thích cách tính từng công trình
+                </h4>
+                <ul className="list-disc list-outside ml-4 space-y-1.5 text-gray-600 leading-relaxed text-xs sm:text-sm">
+                  <li>
+                    Nếu công trình đã được nhập ô <strong>Giá trị Thực Tế (Giá trị TT)</strong> quyết toán ở tab Công trình thì hệ thống ưu tiên lấy đúng con số Giá trị Thực Tế đó.
+                  </li>
+                  <li>
+                    Nếu chưa nhập Giá trị Thực Tế, hệ thống tự tính bằng <strong>Giá trị HĐ ban đầu + Các khoản phát sinh mua thêm</strong> của khách.
+                  </li>
+                  <li>
+                    Con số này thể hiện tổng quy mô hợp đồng (gồm cả phần khách đã thanh toán và phần khách còn nợ chưa thu hết).
+                  </li>
+                </ul>
+              </div>
+            </>
+          )}
+
+          {metric === 'LOI_NHUAN' && (
+            <>
+              <div>
+                <h4 className="text-xs font-bold uppercase tracking-wider text-gray-500 mb-2">
+                  1. Công thức tính
+                </h4>
+                <div className="bg-indigo-50 border border-indigo-200 rounded-xl p-3.5 text-center font-bold text-indigo-950 text-sm sm:text-base">
+                  Tổng Lợi Nhuận = Tổng Giá Trị HĐ (Hiệu chỉnh) − Tổng Chi Công Trình
+                </div>
+              </div>
+
+              <div>
+                <h4 className="text-xs font-bold uppercase tracking-wider text-gray-500 mb-2">
+                  2. Phép tính chi tiết từ số liệu hiện tại
+                </h4>
+                <div className="border border-gray-200 rounded-xl divide-y divide-gray-100 overflow-hidden">
+                  <div className="px-3.5 py-2.5 flex justify-between items-center bg-white">
+                    <span>(+) Tổng Giá Trị HĐ ({stats.projectsCount} công trình)</span>
+                    <span className="font-bold text-blue-600">+{formatCurrency(stats.totalGiaTriHD)} đ</span>
+                  </div>
+                  <div className="px-3.5 py-2.5 flex justify-between items-center bg-white">
+                    <span>(−) Tổng Chi trực tiếp của các Công trình (Tổng Chi CT)</span>
+                    <span className="font-bold text-orange-600">−{formatCurrency(stats.totalReportChiCT)} đ</span>
+                  </div>
+                  <div className="px-3.5 py-3 flex justify-between items-center bg-indigo-50 font-bold text-indigo-950">
+                    <span>(=) Tổng Lợi Nhuận Công Trình</span>
+                    <span className="text-base text-indigo-700">{formatCurrency(stats.totalLoiNhuan)} đ</span>
+                  </div>
+                </div>
+              </div>
+
+              <div>
+                <h4 className="text-xs font-bold uppercase tracking-wider text-gray-500 mb-1.5">
+                  3. Giải thích ý nghĩa
+                </h4>
+                <ul className="list-disc list-outside ml-4 space-y-1.5 text-gray-600 leading-relaxed text-xs sm:text-sm">
+                  <li>
+                    Phản ánh <strong>tổng lợi nhuận gộp dự kiến trên hợp đồng</strong> của tất cả công trình sau khi trừ chi phí gắn trực tiếp cho từng công trình (vật tư đối tác cho CT, xuất kho CT, chi thẳng CT).
+                  </li>
+                  <li>
+                    <strong>Khác với Tổng Doanh Thu:</strong> Chỉ số này tính theo tổng giá trị hợp đồng (kể cả phần tiền khách chưa thanh toán hết) và chưa trừ các khoản <em>Vật tư Xưởng chung</em> hay <em>Chi chung Công ty</em>.
+                  </li>
+                </ul>
+              </div>
+            </>
+          )}
+
+          {metric === 'TON_KHO' && (
+            <>
+              <div>
+                <h4 className="text-xs font-bold uppercase tracking-wider text-gray-500 mb-2">
+                  1. Công thức tính
+                </h4>
+                <div className="bg-amber-50 border border-amber-200 rounded-xl p-3.5 text-center font-bold text-amber-950 text-sm sm:text-base">
+                  Tồn Kho = ∑ (Tổng SL Nhập − Tổng SL Xuất) × Đơn giá nhập gần nhất
+                </div>
+              </div>
+
+              <div>
+                <h4 className="text-xs font-bold uppercase tracking-wider text-gray-500 mb-2">
+                  2. Chi tiết số liệu hiện tại
+                </h4>
+                <div className="border border-gray-200 rounded-xl divide-y divide-gray-100 overflow-hidden">
+                  <div className="px-3.5 py-2.5 flex justify-between items-center bg-white">
+                    <span>Tổng số mặt hàng quản lý trong Kho</span>
+                    <span className="font-bold text-gray-900">{stats.inventoryItemsCount} mặt hàng</span>
+                  </div>
+                  <div className="px-3.5 py-3 flex justify-between items-center bg-amber-50 font-bold text-amber-950">
+                    <span>(=) Tổng Giá Trị Tiền Hàng Đang Tồn Kho</span>
+                    <span className="text-base text-amber-700">{formatCurrency(stats.totalInventoryValue)} đ</span>
+                  </div>
+                </div>
+              </div>
+
+              <div>
+                <h4 className="text-xs font-bold uppercase tracking-wider text-gray-500 mb-1.5">
+                  3. Giải thích ý nghĩa
+                </h4>
+                <ul className="list-disc list-outside ml-4 space-y-1.5 text-gray-600 leading-relaxed text-xs sm:text-sm">
+                  <li>
+                    Là tổng giá trị tiền vốn đang nằm dưới dạng hàng hóa, vật tư, thiết bị còn lưu giữ trong tab <strong>Kho</strong> (chưa xuất dùng cho công trình).
+                  </li>
+                  <li>
+                    Mỗi khi bạn bấm <strong>Xuất Hàng</strong> ở tab Kho cho một công trình, giá trị <strong>Tồn Kho</strong> tự động giảm tương ứng và chuyển sang <strong>Tổng Chi Công Trình</strong> của công trình đó.
+                  </li>
+                </ul>
+              </div>
+            </>
+          )}
+        </div>
+
+        {/* Footer */}
+        <div className="p-4 border-t border-gray-100 bg-gray-50 shrink-0">
+          <button
+            type="button"
+            onClick={onClose}
+            className="w-full bg-gray-900 hover:bg-gray-800 text-white font-semibold py-2.5 rounded-xl transition-colors text-sm"
+          >
+            Đã hiểu
           </button>
         </div>
       </div>

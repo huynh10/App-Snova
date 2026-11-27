@@ -415,8 +415,8 @@ export default function QuickExpenseModal({ currentUser, onClose }: { currentUse
       return;
     }
 
-    if (expenseMode === 'PARTNER_MATERIAL' && (!customerId || !partnerId)) {
-      setErrorMsg('Mục "Vật tư đối tác" bắt buộc chọn đầy đủ Tên Công Trình và Chọn Đối Tác.');
+    if (expenseMode === 'PARTNER_MATERIAL' && !partnerId) {
+      setErrorMsg('Mục "Vật tư đối tác" bắt buộc chọn Đối Tác (Nhà cung cấp).');
       return;
     }
 
@@ -471,7 +471,7 @@ export default function QuickExpenseModal({ currentUser, onClose }: { currentUse
       quantity: 1,
       purchaseAmount: finalPurchaseAmount,
       paidAmount: finalPaidAmount,
-      note: '',
+      note: content,
       createdAt: new Date().toISOString(),
       createdBy: currentUser.id
     };
@@ -496,7 +496,7 @@ export default function QuickExpenseModal({ currentUser, onClose }: { currentUse
     {
       id: 'PARTNER_MATERIAL',
       title: 'Vật tư đối tác',
-      subtitle: 'Lấy hàng ĐT cho CT',
+      subtitle: 'Cho CT hoặc Xưởng chung',
       activeStyle: 'border-orange-500 bg-orange-50 text-orange-900 ring-2 ring-orange-200'
     },
     {
@@ -724,7 +724,12 @@ export default function QuickExpenseModal({ currentUser, onClose }: { currentUse
             {(expenseMode === 'PARTNER_MATERIAL' || expenseMode === 'PROJECT_DIRECT') && (
               <div>
                 <label className="block text-sm font-medium text-gray-700 mb-1">
-                  Tên Công Trình <span className="text-red-500">*</span>
+                  Tên Công Trình{' '}
+                  {expenseMode === 'PROJECT_DIRECT' ? (
+                    <span className="text-red-500">*</span>
+                  ) : (
+                    <span className="text-xs font-normal text-gray-500">(Để trống nếu dùng chung Xưởng)</span>
+                  )}
                 </label>
                 <MobileSearchableSelect
                   options={customers}
@@ -733,8 +738,16 @@ export default function QuickExpenseModal({ currentUser, onClose }: { currentUse
                     setCustomerId(val);
                     setErrorMsg('');
                   }}
-                  placeholder="-- Chọn công trình --"
-                  emptyOptionLabel="-- Bỏ chọn --"
+                  placeholder={
+                    expenseMode === 'PARTNER_MATERIAL'
+                      ? '-- Dùng chung Xưởng (Nhiều công trình) --'
+                      : '-- Chọn công trình --'
+                  }
+                  emptyOptionLabel={
+                    expenseMode === 'PARTNER_MATERIAL'
+                      ? '-- Dùng chung Xưởng (Nhiều công trình) --'
+                      : '-- Bỏ chọn --'
+                  }
                 />
               </div>
             )}

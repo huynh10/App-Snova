@@ -1143,7 +1143,7 @@ export default function App() {
       </header>
 
       {/* MAIN CONTENT */}
-      <main className={`flex-1 overflow-y-auto hide-scrollbar p-4 pb-24 w-full mx-auto relative z-0 ${activeTab === 'customers' ? 'max-w-[100%]' : 'max-w-7xl'}`}>
+      <main className={`flex-1 overflow-y-auto hide-scrollbar pb-24 w-full mx-auto relative z-0 ${activeTab === 'customers' || activeTab === 'finance' ? 'max-w-[100%] p-2 sm:p-4 xl:px-6' : 'max-w-7xl p-4'}`}>
         {activeTab === 'dashboard' && (
           <div className="space-y-8 max-w-6xl mx-auto">
 
