@@ -1082,10 +1082,21 @@ export default function FinanceTab({ currentUser }: FinanceTabProps) {
     .filter(item => item.meta.kind === 'COMPANY_GENERAL')
     .reduce((sum, item) => sum + item.meta.amount, 0);
 
-  const totalGiaTriHD = reportData.reduce((sum, r) => sum + r.giaTriHD, 0);
-  const totalReportChiCT = reportData.reduce((sum, r) => sum + r.tongChi, 0);
-  const totalLoiNhuan = reportData.reduce((sum, r) => sum + r.loiNhuan, 0);
-  const tongDoanhThu = totalOverallThu - totalRealExpense - totalInventoryValue;
+  const totalGiaTriHD = customers.reduce((sum, customer) => {
+    let customerTx = customerTransactions.filter(t => t.customerId === customer.id);
+    if (summaryStartDate) customerTx = customerTx.filter(t => t.date >= summaryStartDate);
+    if (summaryEndDate) customerTx = customerTx.filter(t => t.date <= summaryEndDate);
+    const totalPurchase = customerTx.reduce((s, t) => s + t.purchaseAmount, 0);
+    const giaTriHD = customer.initialDebt + totalPurchase;
+    const effectiveValue =
+      customer.actualValue !== undefined && customer.actualValue !== null
+        ? customer.actualValue
+        : giaTriHD;
+    return sum + effectiveValue;
+  }, 0);
+  const totalOutflow = totalRealExpense + totalInventoryValue;
+  const tongDoanhThu = totalOverallThu - totalOutflow;
+  const totalLoiNhuan = totalGiaTriHD - totalOutflow;
 
   return (
     <div className="w-full mx-auto space-y-3 sm:space-y-4 lg:space-y-5 relative pb-12 sm:pb-16">
@@ -1203,14 +1214,14 @@ export default function FinanceTab({ currentUser }: FinanceTabProps) {
             tongDoanhThu,
             totalOverallThu,
             totalRealExpense,
+            totalOutflow,
             totalProjectRealChi,
             totalWorkshopChi,
             totalCompanyGenChi,
             totalInventoryValue,
             totalGiaTriHD,
-            totalReportChiCT,
             totalLoiNhuan,
-            projectsCount: reportData.length,
+            projectsCount: customers.length,
             inventoryItemsCount: inventoryItems.length
           }}
         />
@@ -2242,12 +2253,12 @@ function MetricFormulaModal({
     tongDoanhThu: number;
     totalOverallThu: number;
     totalRealExpense: number;
+    totalOutflow: number;
     totalProjectRealChi: number;
     totalWorkshopChi: number;
     totalCompanyGenChi: number;
     totalInventoryValue: number;
     totalGiaTriHD: number;
-    totalReportChiCT: number;
     totalLoiNhuan: number;
     projectsCount: number;
     inventoryItemsCount: number;
@@ -2268,7 +2279,7 @@ function MetricFormulaModal({
       : metric === 'GIA_TRI_HD'
       ? 'Tổng Giá Trị HĐ (Hiệu Chỉnh)'
       : metric === 'LOI_NHUAN'
-      ? 'Tổng Lợi Nhuận Công Trình'
+      ? 'Tổng Lợi Nhuận (Dự Kiến Theo HĐ)'
       : 'Giá Trị Hàng Tồn Kho';
 
   const mainValue =
@@ -2315,30 +2326,32 @@ function MetricFormulaModal({
             <>
               <div>
                 <h4 className="text-xs font-bold uppercase tracking-wider text-gray-500 mb-2">
-                  1. Công thức tính
+                  1. Công thức tính (Tiền thật cầm về — không tính hàng tồn kho)
                 </h4>
                 <div className="bg-emerald-50 border border-emerald-200 rounded-xl p-3.5 text-center font-bold text-emerald-950 text-sm sm:text-base">
-                  Tổng Doanh Thu = Tổng Thu − Tổng Chi Phí Thực Tế − Tồn Kho
+                  Tổng Doanh Thu = Tổng Thực Thu − Tổng Chi Phí Đã Bỏ Ra
                 </div>
               </div>
 
               <div>
                 <h4 className="text-xs font-bold uppercase tracking-wider text-gray-500 mb-2">
-                  2. Phép tính chi tiết từ số liệu hiện tại
+                  2. Phép tính tự động theo số liệu hiện tại
                 </h4>
                 <div className="border border-gray-200 rounded-xl divide-y divide-gray-100 overflow-hidden">
                   <div className="px-3.5 py-2.5 flex justify-between items-center bg-white">
-                    <span>(+) Tổng Thu thực tế (khách đã thanh toán)</span>
+                    <span>(+) Tổng Thực Thu (khách đã thanh toán)</span>
                     <span className="font-bold text-green-600">+{formatCurrency(stats.totalOverallThu)} đ</span>
                   </div>
                   <div className="px-3.5 py-2.5 bg-gray-50/70 space-y-1.5">
                     <div className="flex justify-between items-center">
-                      <span>(−) Tổng Chi Phí Thực Tế</span>
-                      <span className="font-bold text-orange-600">−{formatCurrency(stats.totalRealExpense)} đ</span>
+                      <span>(−) Tổng Chi Phí Đã Bỏ Ra</span>
+                      <span className="font-bold text-orange-600">
+                        −{formatCurrency(stats.totalOutflow)} đ
+                      </span>
                     </div>
                     <div className="pl-3 border-l-2 border-orange-200 text-xs text-gray-500 space-y-1">
                       <div className="flex justify-between">
-                        <span>• Chi các Công trình (vật tư ĐT, xuất kho, chi thẳng CT):</span>
+                        <span>• Chi các Công trình (chỉ tính vật tư đã xuất dùng):</span>
                         <span className="font-medium text-gray-700">{formatCurrency(stats.totalProjectRealChi)} đ</span>
                       </div>
                       <div className="flex justify-between">
@@ -2349,14 +2362,14 @@ function MetricFormulaModal({
                         <span>• Chi chung Công ty (điện nước, văn phòng...):</span>
                         <span className="font-medium text-gray-700">{formatCurrency(stats.totalCompanyGenChi)} đ</span>
                       </div>
+                      <div className="flex justify-between text-amber-800 font-medium pt-0.5">
+                        <span>• Tiền vốn mua hàng còn nằm trong Kho (chưa bán):</span>
+                        <span>{formatCurrency(stats.totalInventoryValue)} đ</span>
+                      </div>
                     </div>
                   </div>
-                  <div className="px-3.5 py-2.5 flex justify-between items-center bg-white">
-                    <span>(−) Giá trị hàng đang Tồn Kho</span>
-                    <span className="font-bold text-amber-600">−{formatCurrency(stats.totalInventoryValue)} đ</span>
-                  </div>
                   <div className="px-3.5 py-3 flex justify-between items-center bg-emerald-50 font-bold text-emerald-950">
-                    <span>(=) Tổng Doanh Thu còn lại</span>
+                    <span>(=) Tiền thật cầm về (Chưa tính hàng tồn kho)</span>
                     <span className="text-base text-emerald-700">{formatCurrency(stats.tongDoanhThu)} đ</span>
                   </div>
                 </div>
@@ -2368,10 +2381,13 @@ function MetricFormulaModal({
                 </h4>
                 <ul className="list-disc list-outside ml-4 space-y-1.5 text-gray-600 leading-relaxed text-xs sm:text-sm">
                   <li>
-                    Cho biết <strong>số tiền sạch thực tế công ty cầm về</strong> sau khi lấy tổng tiền đã thu của khách trừ hết mọi chi phí thực tế phát sinh (kể cả vật tư đang mua nợ đối tác phải trả) và trừ phần vốn đang nằm trong hàng tồn kho.
+                    Thể hiện <strong>số tiền mặt thực tế công ty cầm về</strong> sau khi lấy tổng số tiền khách đã thanh toán trừ hết toàn bộ chi phí vận hành và tiền vốn đã bỏ ra mua hàng.
                   </li>
                   <li>
-                    <strong>Không bị trừ trùng lặp:</strong> Các lệnh <em>Trả nợ đối tác</em> không bị trừ lại lần 2 (vì đã tính vào chi phí ngay lúc lấy hàng); các phiếu <em>Nhập kho</em> cũng không bị trừ trùng (vì phần đã xuất dùng nằm trong <em>Chi Công trình</em>, phần chưa dùng nằm ở <em>Tồn kho</em>).
+                    <strong>Vì sao trừ cả giá trị Tồn kho:</strong> Khi nhập kho, hệ thống chưa tính ngay vào chi phí công trình mà chỉ trừ dần khi xuất dùng. Phần hàng còn nằm trong kho là tiền vốn đã chi ra nhưng chưa bán thu tiền về, nên được tính vào <em>Tổng Chi Phí Đã Bỏ Ra</em> để phản ánh đúng lượng tiền thật đang nắm giữ.
+                  </li>
+                  <li>
+                    <strong>Không bị trừ trùng lặp:</strong> Các lệnh <em>Trả nợ đối tác</em> không bị trừ lại lần hai (vì chi phí vật tư đã ghi nhận lúc lấy hàng); khi hàng trong kho được xuất bán và thu tiền từ khách, <em>Tổng Thực Thu</em> tăng lên đồng thời vốn tồn kho giảm xuống giúp tiền thật cầm về tự động tăng tương ứng.
                   </li>
                 </ul>
               </div>
@@ -2391,7 +2407,7 @@ function MetricFormulaModal({
 
               <div>
                 <h4 className="text-xs font-bold uppercase tracking-wider text-gray-500 mb-2">
-                  2. Chi tiết số liệu hiện tại
+                  2. Phép tính tự động theo số liệu hiện tại
                 </h4>
                 <div className="border border-gray-200 rounded-xl divide-y divide-gray-100 overflow-hidden">
                   <div className="px-3.5 py-2.5 flex justify-between items-center bg-white">
@@ -2407,17 +2423,17 @@ function MetricFormulaModal({
 
               <div>
                 <h4 className="text-xs font-bold uppercase tracking-wider text-gray-500 mb-1.5">
-                  3. Giải thích cách tính từng công trình
+                  3. Giải thích ý nghĩa
                 </h4>
                 <ul className="list-disc list-outside ml-4 space-y-1.5 text-gray-600 leading-relaxed text-xs sm:text-sm">
                   <li>
-                    Nếu công trình đã được nhập ô <strong>Giá trị Thực Tế (Giá trị TT)</strong> quyết toán ở tab Công trình thì hệ thống ưu tiên lấy đúng con số Giá trị Thực Tế đó.
+                    Nếu công trình đã được cập nhật <strong>Giá trị Thực Tế (Giá trị TT)</strong> quyết toán tại mục Công trình thì hệ thống ưu tiên lấy theo con số thực tế đó.
                   </li>
                   <li>
-                    Nếu chưa nhập Giá trị Thực Tế, hệ thống tự tính bằng <strong>Giá trị HĐ ban đầu + Các khoản phát sinh mua thêm</strong> của khách.
+                    Nếu chưa nhập Giá trị Thực Tế, hệ thống tự động tính bằng <strong>Giá trị HĐ ban đầu cộng với các khoản phát sinh mua thêm</strong> của khách hàng.
                   </li>
                   <li>
-                    Con số này thể hiện tổng quy mô hợp đồng (gồm cả phần khách đã thanh toán và phần khách còn nợ chưa thu hết).
+                    Chỉ số này phản ánh tổng quy mô doanh số ký kết trên hệ thống (bao gồm cả phần tiền khách đã trả và phần công nợ khách hàng chưa thanh toán).
                   </li>
                 </ul>
               </div>
@@ -2431,25 +2447,47 @@ function MetricFormulaModal({
                   1. Công thức tính
                 </h4>
                 <div className="bg-indigo-50 border border-indigo-200 rounded-xl p-3.5 text-center font-bold text-indigo-950 text-sm sm:text-base">
-                  Tổng Lợi Nhuận = Tổng Giá Trị HĐ (Hiệu chỉnh) − Tổng Chi Công Trình
+                  Tổng Lợi Nhuận = Tổng Giá Trị HĐ (Hiệu chỉnh) − Tổng Chi Phí Đã Bỏ Ra
                 </div>
               </div>
 
               <div>
                 <h4 className="text-xs font-bold uppercase tracking-wider text-gray-500 mb-2">
-                  2. Phép tính chi tiết từ số liệu hiện tại
+                  2. Phép tính tự động theo số liệu hiện tại
                 </h4>
                 <div className="border border-gray-200 rounded-xl divide-y divide-gray-100 overflow-hidden">
                   <div className="px-3.5 py-2.5 flex justify-between items-center bg-white">
                     <span>(+) Tổng Giá Trị HĐ ({stats.projectsCount} công trình)</span>
                     <span className="font-bold text-blue-600">+{formatCurrency(stats.totalGiaTriHD)} đ</span>
                   </div>
-                  <div className="px-3.5 py-2.5 flex justify-between items-center bg-white">
-                    <span>(−) Tổng Chi trực tiếp của các Công trình (Tổng Chi CT)</span>
-                    <span className="font-bold text-orange-600">−{formatCurrency(stats.totalReportChiCT)} đ</span>
+                  <div className="px-3.5 py-2.5 bg-gray-50/70 space-y-1.5">
+                    <div className="flex justify-between items-center">
+                      <span>(−) Tổng Chi Phí Đã Bỏ Ra</span>
+                      <span className="font-bold text-orange-600">
+                        −{formatCurrency(stats.totalOutflow)} đ
+                      </span>
+                    </div>
+                    <div className="pl-3 border-l-2 border-orange-200 text-xs text-gray-500 space-y-1">
+                      <div className="flex justify-between">
+                        <span>• Chi các Công trình (chỉ tính vật tư đã xuất dùng):</span>
+                        <span className="font-medium text-gray-700">{formatCurrency(stats.totalProjectRealChi)} đ</span>
+                      </div>
+                      <div className="flex justify-between">
+                        <span>• Vật tư Xưởng chung (gỗ tự nhiên, vật tư phụ...):</span>
+                        <span className="font-medium text-gray-700">{formatCurrency(stats.totalWorkshopChi)} đ</span>
+                      </div>
+                      <div className="flex justify-between">
+                        <span>• Chi chung Công ty (điện nước, văn phòng...):</span>
+                        <span className="font-medium text-gray-700">{formatCurrency(stats.totalCompanyGenChi)} đ</span>
+                      </div>
+                      <div className="flex justify-between text-amber-800 font-medium pt-0.5">
+                        <span>• Tiền vốn mua hàng còn nằm trong Kho (chưa bán):</span>
+                        <span>{formatCurrency(stats.totalInventoryValue)} đ</span>
+                      </div>
+                    </div>
                   </div>
                   <div className="px-3.5 py-3 flex justify-between items-center bg-indigo-50 font-bold text-indigo-950">
-                    <span>(=) Tổng Lợi Nhuận Công Trình</span>
+                    <span>(=) Tổng Lợi Nhuận đạt được theo HĐ</span>
                     <span className="text-base text-indigo-700">{formatCurrency(stats.totalLoiNhuan)} đ</span>
                   </div>
                 </div>
@@ -2461,10 +2499,13 @@ function MetricFormulaModal({
                 </h4>
                 <ul className="list-disc list-outside ml-4 space-y-1.5 text-gray-600 leading-relaxed text-xs sm:text-sm">
                   <li>
-                    Phản ánh <strong>tổng lợi nhuận gộp dự kiến trên hợp đồng</strong> của tất cả công trình sau khi trừ chi phí gắn trực tiếp cho từng công trình (vật tư đối tác cho CT, xuất kho CT, chi thẳng CT).
+                    Thể hiện <strong>tổng lợi nhuận ròng trên hệ thống mà công ty sẽ đạt được</strong> khi thu hồi đủ toàn bộ giá trị hợp đồng hiệu chỉnh và trừ đi mọi chi phí đã bỏ ra.
                   </li>
                   <li>
-                    <strong>Khác với Tổng Doanh Thu:</strong> Chỉ số này tính theo tổng giá trị hợp đồng (kể cả phần tiền khách chưa thanh toán hết) và chưa trừ các khoản <em>Vật tư Xưởng chung</em> hay <em>Chi chung Công ty</em>.
+                    <strong>Mối liên hệ với Tổng Doanh Thu:</strong> Hai chỉ số dùng chung một phần <em>Tổng Chi Phí Đã Bỏ Ra</em>, chỉ khác nhau ở đầu vào: <em>Tổng Doanh Thu</em> lấy số tiền mặt đã thu thật, còn <em>Tổng Lợi Nhuận</em> lấy tổng giá trị hợp đồng (gồm cả phần khách hàng còn nợ chưa thanh toán).
+                  </li>
+                  <li>
+                    Khi khách hàng thanh toán dứt điểm toàn bộ công nợ trên hợp đồng, chỉ số <strong>Tổng Doanh Thu</strong> và <strong>Tổng Lợi Nhuận</strong> sẽ cân bằng nhau.
                   </li>
                 </ul>
               </div>
@@ -2484,7 +2525,7 @@ function MetricFormulaModal({
 
               <div>
                 <h4 className="text-xs font-bold uppercase tracking-wider text-gray-500 mb-2">
-                  2. Chi tiết số liệu hiện tại
+                  2. Phép tính tự động theo số liệu hiện tại
                 </h4>
                 <div className="border border-gray-200 rounded-xl divide-y divide-gray-100 overflow-hidden">
                   <div className="px-3.5 py-2.5 flex justify-between items-center bg-white">
@@ -2504,10 +2545,10 @@ function MetricFormulaModal({
                 </h4>
                 <ul className="list-disc list-outside ml-4 space-y-1.5 text-gray-600 leading-relaxed text-xs sm:text-sm">
                   <li>
-                    Là tổng giá trị tiền vốn đang nằm dưới dạng hàng hóa, vật tư, thiết bị còn lưu giữ trong tab <strong>Kho</strong> (chưa xuất dùng cho công trình).
+                    Là tổng giá trị tiền vốn đang nằm dưới dạng hàng hóa, vật tư, thiết bị còn lưu giữ trong mục <strong>Kho</strong> (chưa xuất dùng cho công trình hoặc chưa bán ra).
                   </li>
                   <li>
-                    Mỗi khi bạn bấm <strong>Xuất Hàng</strong> ở tab Kho cho một công trình, giá trị <strong>Tồn Kho</strong> tự động giảm tương ứng và chuyển sang <strong>Tổng Chi Công Trình</strong> của công trình đó.
+                    Mỗi khi thực hiện <strong>Xuất Hàng</strong> cho một công trình, giá trị <strong>Tồn Kho</strong> tự động giảm tương ứng và chuyển sang chi phí vật tư của công trình đó.
                   </li>
                 </ul>
               </div>
