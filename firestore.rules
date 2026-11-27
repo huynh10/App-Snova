@@ -27,6 +27,7 @@ service cloud.firestore {
         'employee_salary_info', 
         'payroll_locks', 
         'row_tags',
+        'inventoryGroups',
         'inventoryItems',
         'inventoryTransactions',
         'inventoryChecks'

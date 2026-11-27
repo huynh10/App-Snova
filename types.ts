@@ -123,7 +123,7 @@ export interface PaymentCategory {
 export interface RowTag {
   id: string;
   companyId: string;
-  type: 'CUSTOMER' | 'PARTNER' | 'CUSTOMER_PROGRESS' | 'CUSTOMER_NOTE';
+  type: 'CUSTOMER' | 'PARTNER' | 'CUSTOMER_PROGRESS' | 'CUSTOMER_NOTE' | 'INVENTORY_GROUP';
   text: string;
   color: string;
 }
@@ -136,11 +136,20 @@ export interface FinanceCategory {
   createdAt: string;
 }
 
+export interface InventoryGroup {
+  id: string;
+  companyId: string;
+  name: string;
+  order: number;
+  createdAt: string;
+}
+
 export interface InventoryItem {
   id: string;
   companyId: string;
   name: string;
   unit: string;
+  groupId?: string | null;
   createdAt: string;
 }
 

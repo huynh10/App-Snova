@@ -15,7 +15,7 @@ import {
 import { ref, uploadBytes, getDownloadURL, deleteObject, listAll } from "firebase/storage";
 import { db, storage } from "./firebaseConfig";
 import bcrypt from 'bcryptjs';
-import { User, Task, TaskStatus, Partner, Product, PartnerTransaction, Customer, PaymentCategory, CustomerTransaction, FinanceCategory, SalaryConfig, Attendance, AdvancePayment, Payroll, EmployeeSalaryInfo, OTStatus, AttendanceFlag, PayrollLock, RowTag, InventoryItem, InventoryTransaction, InventoryCheck } from '../types';
+import { User, Task, TaskStatus, Partner, Product, PartnerTransaction, Customer, PaymentCategory, CustomerTransaction, FinanceCategory, SalaryConfig, Attendance, AdvancePayment, Payroll, EmployeeSalaryInfo, OTStatus, AttendanceFlag, PayrollLock, RowTag, InventoryGroup, InventoryItem, InventoryTransaction, InventoryCheck } from '../types';
 
 // Collection Names
 const USERS_COL = 'users';
@@ -964,6 +964,118 @@ export const subscribeToPayrollLocks = (companyId: string, month: string, callba
 export const apiUpdatePayrollLock = async (lock: PayrollLock) => {
   if (!db) return;
   await setDoc(doc(db, PAYROLL_LOCKS_COL, lock.id), sanitizePayload(lock));
+};
+
+// --- INVENTORY GROUPS ---
+// Lưu trong bảng 'row_tags' với type = 'INVENTORY_GROUP' để tương thích 100% với Firestore Rules hiện tại
+export const subscribeToInventoryGroups = (companyId: string, callback: (groups: InventoryGroup[]) => void) => {
+  if (!db) return () => {};
+  const key = `inventoryGroups_${companyId}`;
+  const q = query(
+    collection(db, ROW_TAGS_COL),
+    where("companyId", "==", companyId),
+    where("type", "==", "INVENTORY_GROUP")
+  );
+  return createSharedListener(
+    key,
+    q,
+    (items: InventoryGroup[]) => {
+      const sorted = [...items].sort(
+        (a, b) =>
+          (a.order ?? 0) - (b.order ?? 0) ||
+          new Date(a.createdAt || 0).getTime() - new Date(b.createdAt || 0).getTime()
+      );
+      callback(sorted);
+    },
+    (docSnap) => {
+      const d = docSnap.data();
+      return {
+        id: docSnap.id,
+        companyId: d.companyId,
+        name: d.name || d.text || '',
+        order: typeof d.order === 'number' ? d.order : 0,
+        createdAt: d.createdAt || ''
+      } as InventoryGroup;
+    }
+  );
+};
+
+export const apiAddInventoryGroup = async (group: InventoryGroup) => {
+  if (!db) return;
+  const docRef = doc(db, ROW_TAGS_COL, group.id);
+  await setDoc(
+    docRef,
+    sanitizePayload({
+      ...group,
+      type: 'INVENTORY_GROUP',
+      text: group.name,
+      color: '#10b981'
+    })
+  );
+};
+
+export const apiUpdateInventoryGroup = async (group: InventoryGroup) => {
+  if (!db) return;
+  const docRef = doc(db, ROW_TAGS_COL, group.id);
+  await setDoc(
+    docRef,
+    sanitizePayload({
+      ...group,
+      type: 'INVENTORY_GROUP',
+      text: group.name,
+      color: '#10b981'
+    }),
+    { merge: true }
+  );
+};
+
+export const apiReorderInventoryGroups = async (groups: InventoryGroup[]) => {
+  if (!db || groups.length === 0) return;
+  const batch = writeBatch(db);
+  groups.forEach((g, idx) => {
+    const docRef = doc(db, ROW_TAGS_COL, g.id);
+    batch.update(docRef, { order: idx });
+  });
+  await batch.commit();
+};
+
+export const apiDeleteInventoryGroup = async (groupId: string, affectedItemIds: string[] = []) => {
+  if (!db) return;
+  let batch = writeBatch(db);
+  batch.delete(doc(db, ROW_TAGS_COL, groupId));
+  let opCount = 1;
+
+  for (const itemId of affectedItemIds) {
+    batch.update(doc(db, 'inventoryItems', itemId), { groupId: null });
+    opCount++;
+    if (opCount % 400 === 0) {
+      await batch.commit();
+      batch = writeBatch(db);
+    }
+  }
+
+  if (opCount % 400 !== 0) {
+    await batch.commit();
+  }
+};
+
+export const apiMoveInventoryItemsToGroup = async (itemIds: string[], targetGroupId: string | null) => {
+  if (!db || itemIds.length === 0) return;
+  let batch = writeBatch(db);
+  let opCount = 0;
+
+  for (const itemId of itemIds) {
+    batch.update(doc(db, 'inventoryItems', itemId), { groupId: targetGroupId || null });
+    opCount++;
+    if (opCount % 400 === 0) {
+      await batch.commit();
+      batch = writeBatch(db);
+    }
+  }
+
+  if (opCount % 400 !== 0) {
+    await batch.commit();
+  }
 };
 
 // --- INVENTORY ITEMS ---
